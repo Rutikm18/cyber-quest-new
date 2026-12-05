@@ -1,0 +1,9 @@
+# Office programs (lower-case file names). Same list as OFFICE_APPS in sysmon_pipeline.py
+winword.exe
+excel.exe
+powerpnt.exe
+outlook.exe
+onenote.exe
+msaccess.exe
+mspub.exe
+visio.exe

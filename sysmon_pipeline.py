@@ -110,7 +110,7 @@ def _xml_unescape(c):
 
 
 def parse_sysmon(bronze, raw_map=RAW_FIELD_MAP, outer_map=OUTER_FIELD_MAP, dedupe=False):
-    df = ensure_columns(bronze, list(outer_map) + ["_raw", "_source_file", "_ingest_ts"])
+    df = ensure_columns(bronze, list(outer_map) + ["_raw", "_time", "_source_file", "_ingest_ts"])
     # "_malformed" receives the original text whenever _raw is not valid JSON
     schema = StructType([StructField(k, StringType()) for k in raw_map]
                         + [StructField("_malformed", StringType())])
@@ -120,6 +120,9 @@ def parse_sysmon(bronze, raw_map=RAW_FIELD_MAP, outer_map=OUTER_FIELD_MAP, dedup
         *[F.col(k).alias(v) for k, v in outer_map.items()],
         *[F.col("_r." + k).alias(v) for k, v in raw_map.items()],
         "_raw", "_source_file", "_ingest_ts",
+        # _time = when Windows WROTE the event (same as SystemTime, without the stray quotes).
+        # Epoch seconds like 1674818387.009 -> round to whole milliseconds -> timestamp.
+        F.timestamp_millis(F.round(F.col("_time").cast("double") * 1000).cast("long")).alias("logged_time"),
         (F.col("_raw").isNull() | F.col("_r._malformed").isNotNull()).alias("parse_failed"),
     )
     df = (df.withColumn("event_code", F.col("event_code").cast("int"))
@@ -167,6 +170,8 @@ def validate_silver(df, expected_fields=EXPECTED_FIELDS, known=KNOWN_EVENT_CODES
 
     check("parse_failed", df.filter("parse_failed").count())
     check("null_event_time", df.filter("event_time IS NULL").count())
+    check("null_logged_time", df.filter("logged_time IS NULL").count())
+    check("logged_before_event", df.filter("logged_time < event_time").count())  # clock sanity
     check("null_event_code", df.filter("event_code IS NULL").count())
     check("unknown_event_codes", df.filter(~F.col("event_code").isin(*known)).count())
     keyed = df.filter("event_record_id IS NOT NULL")
@@ -201,11 +206,12 @@ def detect_office_dns(silver, office_apps=OFFICE_APPS, allow_suffixes=ALLOW_SUFF
         allowed = allowed | (name == s) | name.endswith("." + s)
 
     dns = (silver.filter((F.col("event_code") == 22) & ~allowed)
-                 .select("computer", "process_guid", "process_id", "event_time", "image", "image_name",
-                         "query_name", "query_ips")
+                 .select("computer", "event_record_id", "process_guid", "process_id", "event_time",
+                         "image", "image_name", "query_name", "query_ips")
                  .withColumn("dns_id", F.monotonically_increasing_id()))
     proc = (silver.filter(F.col("event_code") == 1).dropDuplicates(["computer", "process_guid"])
-                  .select("computer", "process_guid", F.col("user").alias("proc_user"),
+                  .select("computer", "process_guid", F.col("event_time").alias("proc_start_time"),
+                          F.col("user").alias("proc_user"),
                           F.lower("original_file_name").alias("orig_name"), "logon_id",
                           "command_line", "parent_image", "parent_command_line",
                           "sha256", "current_directory", "integrity_level"))
@@ -218,13 +224,18 @@ def detect_office_dns(silver, office_apps=OFFICE_APPS, allow_suffixes=ALLOW_SUFF
     by_path = F.col("image_name").isin(apps)
     by_orig = F.col("orig_name").isin(apps)
     j = (j.filter(by_path | by_orig)
-          .withColumn("matched_by", F.when(by_path, "image").otherwise("original_file_name")))
+          .withColumn("matched_by", F.when(by_path, "image").otherwise("original_file_name"))
+          # how long after the Office program started did it make this lookup? (null if no Event 1)
+          .withColumn("seconds_after_open", F.round(
+              F.expr("(unix_millis(event_time) - unix_millis(proc_start_time)) / 1000.0"), 3)
+              .cast("double")))   # plain number (the division gives a DECIMAL)
     j = j.join(net, (j.computer == net.n_computer) & (j.process_guid == net.n_guid)
                     & F.expr("array_contains(query_ips, n_ip)")
                     & (net.net_time >= j.event_time)
                     & F.expr(f"net_time <= event_time + INTERVAL {int(window_seconds)} SECONDS"),
                "left")
-    keep = ["event_time", "computer", "proc_user", "logon_id", "process_id", "image", "matched_by",
+    keep = ["event_time", "computer", "event_record_id", "proc_user", "logon_id", "process_id", "image",
+            "matched_by", "proc_start_time", "seconds_after_open",
             "query_name", "query_ips",
             "command_line", "parent_image", "parent_command_line", "sha256",
             "current_directory", "integrity_level"]
@@ -232,6 +243,6 @@ def detect_office_dns(silver, office_apps=OFFICE_APPS, allow_suffixes=ALLOW_SUFF
              .agg(*[F.first(c).alias(c) for c in keep],
                   F.count("n_ip").alias("connections_after_lookup"),
                   F.min("net_time").alias("first_connection"),
-                  F.first("n_port").alias("dest_port"))
+                  F.min_by("n_port", "net_time").alias("dest_port"))  # port of the EARLIEST connection
              .withColumn("connected", F.col("connections_after_lookup") > 0)
              .drop("dns_id").orderBy("event_time"))

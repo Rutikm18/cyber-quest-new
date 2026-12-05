@@ -1,0 +1,22 @@
+id = "hunt_domain_pivot"
+title = "Everything the processes that looked up a domain did next"
+version = 1
+description = "Pivot from a domain to the processes that resolved it, then list their events in time order."
+
+[params]
+domain = "www.mediafire.com"
+
+[query]
+sql = '''
+WITH who AS (
+    SELECT DISTINCT computer, process_guid
+    FROM sysmon_silver
+    WHERE event_code = 22 AND query_name_lc = lower(:domain)
+)
+SELECT s.event_time, s.computer, s.event_code, s.image_name, s.query_name,
+       s.dest_ip, s.dest_port, s.target_filename, s.target_object
+FROM sysmon_silver s
+JOIN who USING (computer, process_guid)
+WHERE s.event_code IN (1, 3, 11, 13, 22)
+ORDER BY s.event_time
+'''

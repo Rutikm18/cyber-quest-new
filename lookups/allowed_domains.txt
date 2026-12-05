@@ -1,0 +1,6 @@
+# Allowed Microsoft domain suffixes. A domain is allowed if it IS one of these or is a TRUE sub-domain.
+# User-content services (sharepoint, onedrive, blob storage) are NOT here on purpose: attackers host files there.
+office.com
+office.net
+microsoft.com
+microsoftonline.com

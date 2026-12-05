@@ -1,0 +1,21 @@
+id = "det_002_run_key_write"
+title = "Autostart (Run / RunOnce) registry value set"
+version = 1
+status = "production"
+severity = "low"
+attack = ["T1547.001"]
+description = "A program set a registry value that starts a program at every logon (persistence)."
+false_positives = ["installers and updaters (OneDrive, Teams) register themselves"]
+expected_on_sample = 2
+
+[query]
+sql = '''
+SELECT r.event_time, r.computer, r.event_record_id, r.process_guid,
+       coalesce(p.user, r.user) AS user, r.image, p.command_line,
+       concat(r.target_object, ' = ', coalesce(r.details, '')) AS evidence,
+       CAST(NULL AS BOOLEAN) AS confirmed
+FROM sysmon_silver r
+LEFT SEMI JOIN lkp_run_keys k ON contains(lower(r.target_object), k.value)
+LEFT JOIN proc_start p ON p.computer = r.computer AND p.process_guid = r.process_guid
+WHERE r.event_code = 13
+'''

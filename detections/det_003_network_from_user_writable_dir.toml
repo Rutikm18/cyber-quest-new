@@ -1,0 +1,21 @@
+id = "det_003_network_from_user_writable_dir"
+title = "Program in a user-writable folder connected out"
+version = 1
+status = "experimental"          # not tuned yet: noisy on real networks
+severity = "low"
+attack = ["T1105", "T1071"]
+description = "An outbound connection from a program that lives in Temp, AppData, Downloads or Users\\Public."
+false_positives = ["per-user installs (Teams, Zoom, browsers in AppData)"]
+expected_on_sample = 6
+
+[query]
+sql = '''
+SELECT n.event_time, n.computer, n.event_record_id, n.process_guid,
+       coalesce(p.user, n.user) AS user, n.image, p.command_line,
+       concat(n.dest_ip, ':', n.dest_port) AS evidence,
+       CAST(NULL AS BOOLEAN) AS confirmed
+FROM sysmon_silver n
+LEFT SEMI JOIN lkp_user_writable_dirs d ON contains(lower(n.image), d.value)
+LEFT JOIN proc_start p ON p.computer = n.computer AND p.process_guid = n.process_guid
+WHERE n.event_code = 3 AND n.initiated = true
+'''

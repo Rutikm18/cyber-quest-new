@@ -1,0 +1,18 @@
+id = "hunt_dns_by_process"
+title = "Which programs look up which domains (non-Microsoft first)"
+version = 1
+description = "Baseline view: what normal DNS looks like, and what stands out."
+
+[query]
+sql = '''
+SELECT d.computer, d.image_name, d.query_name,
+       COUNT(DISTINCT d.event_record_id) AS lookups,
+       MAX(w.value) IS NULL               AS non_microsoft,
+       MIN(d.event_time)                  AS first_seen
+FROM sysmon_silver d
+LEFT JOIN lkp_allowed_domains w
+       ON d.query_name_lc = w.value OR endswith(d.query_name_lc, concat('.', w.value))
+WHERE d.event_code = 22
+GROUP BY d.computer, d.image_name, d.query_name
+ORDER BY non_microsoft DESC, lookups DESC
+'''

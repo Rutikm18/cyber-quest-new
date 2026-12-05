@@ -1,0 +1,5 @@
+# Folders any user can write to (lower-case, matched with contains())
+\temp\
+\appdata\
+\downloads\
+\users\public\

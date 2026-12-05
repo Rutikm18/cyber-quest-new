@@ -1,0 +1,3 @@
+# Registry paths that start programs at logon (lower-case, matched with contains())
+\currentversion\run\
+\currentversion\runonce\

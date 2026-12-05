@@ -1,0 +1,45 @@
+id = "det_001_office_dns_non_ms"
+title = "Office app resolved a non-Microsoft domain"
+version = 1
+status = "production"            # experimental | production | deprecated
+severity = "medium"              # low | medium | high
+attack = ["T1566.001", "T1204.002"]
+description = """
+An Office program looked up a domain that is not on the Microsoft allowlist.
+confirmed = the same process then connected OUT to an IP that lookup returned, within window_seconds.
+"""
+false_positives = ["documents with legitimate outside links or images", "add-ins", "Microsoft domains missing from the allowlist"]
+expected_on_sample = 1           # alerts on data/sysmon_spearphish_cribl.json (checked by the tests)
+
+[params]
+window_seconds = 60
+
+# Literal string (three single quotes): backslashes are kept as typed, nothing is escaped.
+[query]
+sql = '''
+WITH dns AS (
+    SELECT d.*
+    FROM sysmon_silver d
+    LEFT ANTI JOIN lkp_allowed_domains w
+           ON d.query_name_lc = w.value OR endswith(d.query_name_lc, concat('.', w.value))
+    WHERE d.event_code = 22
+),
+office AS (
+    SELECT dns.*, p.user AS proc_user, p.command_line AS proc_command_line
+    FROM dns
+    LEFT JOIN proc_start p ON p.computer = dns.computer AND p.process_guid = dns.process_guid
+    WHERE dns.image_name IN (SELECT value FROM lkp_office_apps)
+       OR p.original_file_name_lc IN (SELECT value FROM lkp_office_apps)
+)
+SELECT o.event_time, o.computer, o.event_record_id, o.process_guid,
+       o.proc_user AS user, o.image, o.proc_command_line AS command_line,
+       o.query_name AS evidence,
+       COUNT(n.dest_ip) > 0 AS confirmed
+FROM office o
+LEFT JOIN net_out n
+       ON  n.computer = o.computer AND n.process_guid = o.process_guid
+       AND array_contains(o.query_ips, n.dest_ip)
+       AND n.event_time >= o.event_time
+       AND n.event_time <= o.event_time + make_dt_interval(0, 0, 0, :window_seconds)
+GROUP BY ALL
+'''
