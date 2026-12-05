@@ -1,16 +1,18 @@
-# Part 2: complete step-by-step guide (detection engineering)
+# Part 2: complete step-by-step guide (detection engineering + use-case library)
 
 **What this is:** every step to finish Part 2, in order, with the exact code, the output you should see, the edge cases, and how to test. **You run every step yourself.**
 
 **What I ran before writing this** (on a copy of your code: `origin/main` + the Part 1 `logged_time` edits, pyspark 4.3.0, Linux):
-- the module changes below → **43 of 43 tests pass**
-- a "break it on purpose" check: I planted **10 different bugs**, one at a time, and **each one made a test fail** (section 7)
-- all notebook cells below, **twice, top to bottom, on the real data**, with the same results both times
+- the module changes and the use-case library → **61 of 61 tests pass** (43 pipeline + 18 library)
+- a "break it on purpose" check on `detect_office_dns()`: I planted **10 different bugs**, one at a time, and **each one made a test fail** (Step 7)
+- all **17 notebook cells** below, **twice, top to bottom, on the real data**, with the same results both times
+- three independent methods give the same alert: step-by-step SQL, the tested function, the detection file
 - the Java fix for cell 1 (Step 0) on Linux
 
-**Two choices I made because you said "use that approach". Drop them if you want:**
+**Choices made** (the first two because you said "use that approach"; drop them if you want):
 1. A new result column, **`seconds_after_open`**: seconds between Word starting and the DNS lookup (2.668 here).
-2. The **MITRE mapping T1221 (Template Injection)**, marked **"likely", not proven** (reasons in Step 7).
+2. The **MITRE mapping T1221 (Template Injection)**, marked **"likely", not proven** (reasons in Step 8).
+3. The **use-case library in TOML** (you chose TOML). It **replaces** the earlier rule-engine idea in `RULE_LIBRARY_GUIDE.md`: each rule is now plain SQL in a file, not SQL assembled from pieces.
 
 ---
 
@@ -23,18 +25,20 @@ Step 0  Fix cell 1 (Java path)              → notebook runs on any machine, no
 Step 1  Finish Part 1 edits (logged_time)   → if not done yet
 Step 2  Module: 5 small edits               → detect_office_dns() returns record id, timing, earliest port
 Step 3  Tests: 1 helper fix + 11 new tests  → 43 tests OK
-Step 4  Notebook: markdown + 12 code cells  → explore → 6 stages → cross-check → funnel → traps
-Step 5  Edge factors                        → what can go wrong, and which test proves it's handled
-Step 6  Testing strategy                    → 7 layers, incl. "break it on purpose"
-Step 7  Write-up (ADS headings)             → the "design process documented" part
-Step 8  Final checks                        → Restart & Run All, tests, git
+Step 4  Use-case library (TOML files)       → detections/, hunts/, lookups/, usecases.py → 61 tests OK
+Step 5  Notebook: markdown + 17 code cells  → explore → 6 stages → checks → library → hunts
+Step 6  Edge factors                        → what can go wrong, and which test proves it's handled
+Step 7  Testing strategy                    → 8 layers, incl. "break it on purpose"
+Step 8  Write-up (ADS headings)             → the "design process documented" part
+Step 9  Final checks                        → Restart & Run All, tests, git
 ```
 
-**Two layers that check each other** (the core idea, worth saying in the interview):
+**Three layers that check each other** (the core idea, worth saying in the interview):
 ```
-Layer 1  NOTEBOOK   step-by-step Spark SQL views     → easy to read, shows the reasoning
-Layer 2  MODULE     detect_office_dns() + unit tests → reusable, tested
-Check    both must return exactly the same rows      → two independent methods agree = confidence
+Layer 1  NOTEBOOK   step-by-step Spark SQL views        → easy to read, shows the reasoning
+Layer 2  MODULE     detect_office_dns() + unit tests    → reusable, tested
+Layer 3  LIBRARY    detections/*.toml + hunts/*.toml    → many use cases, one loader, saved hunt results
+Check    all three return exactly the same alert        → independent methods agree = confidence
 ```
 
 ---
@@ -237,21 +241,160 @@ python -m unittest discover -s tests -v
 
 ---
 
-## Step 4. Notebook cells (Part 2 section)
+## Step 4. The use-case library (detections and hunts as files)
 
-Put these under `## Part 2: Detection Engineering`, in this order. Before each code cell, add a **short markdown cell in your own words** (I give the idea; you write it).
+**What it is:** each detection and each analytics query (a "hunt") is stored as **one TOML file**. One small module, `usecases.py`, reads the files, checks them, runs them, and can save hunt results so you can reuse them later. This is how Elastic stores its rules (TOML files in a folder). Sigma and Splunk do the same with YAML.
+
+```
+detections/   det_001_office_dns_non_ms.toml            the Part 2 rule, as a file
+              det_002_run_key_write.toml                autostart registry value (persistence)
+              det_003_network_from_user_writable_dir.toml   experimental: noisy, not tuned
+hunts/        hunt_dns_by_process.toml                  baseline: which program looks up which domain
+              hunt_domain_pivot.toml                    from a domain to everything those processes did (input: domain)
+lookups/      office_apps.txt, allowed_domains.txt, run_keys.txt, user_writable_dirs.txt
+usecases.py   the loader (the only code)
+tests/test_usecases.py   18 tests for the loader and the files
+output/       saved hunt results (NOT in git: sensitive)
+```
+
+### 4a. Get the files
+
+All the files are in **`part2_usecase_library.zip`** (sent with this guide). They're the exact files I tested.
+1. Check your Python version: `python --version` must be **3.11 or newer**. `tomllib`, the TOML reader, is built into Python only from 3.11.
+2. Unzip into your repo folder, so `detections/`, `hunts/`, `lookups/` and `usecases.py` sit next to `sysmon_pipeline.py`, and `test_usecases.py` lands in `tests/`.
+3. Keep saved results out of git (they hold real log data). Add one line to `.gitignore`:
+```bash
+printf '\noutput/\n' >> .gitignore
+```
+4. Run the tests: `python -m unittest discover -s tests -v` → **`Ran 61 tests ... OK`** (59 if Step 1 isn't done). One test **breaks a file on purpose**, so you'll see a long Spark `ERROR ... no_such_table` message in the output. That's expected.
+
+### 4b. Read one detection file (be ready to explain every line)
+
+`detections/det_001_office_dns_non_ms.toml`:
+```toml
+id = "det_001_office_dns_non_ms"
+title = "Office app resolved a non-Microsoft domain"
+version = 1
+status = "production"            # experimental | production | deprecated
+severity = "medium"              # low | medium | high
+attack = ["T1566.001", "T1204.002"]
+description = """
+An Office program looked up a domain that is not on the Microsoft allowlist.
+confirmed = the same process then connected OUT to an IP that lookup returned, within window_seconds.
+"""
+false_positives = ["documents with legitimate outside links or images", "add-ins", "Microsoft domains missing from the allowlist"]
+expected_on_sample = 1           # alerts on data/sysmon_spearphish_cribl.json (checked by the tests)
+
+[params]
+window_seconds = 60
+
+# Literal string (three single quotes): backslashes are kept as typed, nothing is escaped.
+[query]
+sql = '''
+WITH dns AS (
+    SELECT d.*
+    FROM sysmon_silver d
+    LEFT ANTI JOIN lkp_allowed_domains w
+           ON d.query_name_lc = w.value OR endswith(d.query_name_lc, concat('.', w.value))
+    WHERE d.event_code = 22
+),
+office AS (
+    SELECT dns.*, p.user AS proc_user, p.command_line AS proc_command_line
+    FROM dns
+    LEFT JOIN proc_start p ON p.computer = dns.computer AND p.process_guid = dns.process_guid
+    WHERE dns.image_name IN (SELECT value FROM lkp_office_apps)
+       OR p.original_file_name_lc IN (SELECT value FROM lkp_office_apps)
+)
+SELECT o.event_time, o.computer, o.event_record_id, o.process_guid,
+       o.proc_user AS user, o.image, o.proc_command_line AS command_line,
+       o.query_name AS evidence,
+       COUNT(n.dest_ip) > 0 AS confirmed
+FROM office o
+LEFT JOIN net_out n
+       ON  n.computer = o.computer AND n.process_guid = o.process_guid
+       AND array_contains(o.query_ips, n.dest_ip)
+       AND n.event_time >= o.event_time
+       AND n.event_time <= o.event_time + make_dt_interval(0, 0, 0, :window_seconds)
+GROUP BY ALL
+'''
+```
+How to read it:
+- **The top part is metadata.** `id` must equal the file name. `status` is experimental, production or deprecated. `severity` and `attack` go into every alert. `expected_on_sample` is checked by a test.
+- **`[params]`** holds inputs with default values. The SQL uses them as `:window_seconds`, and the loader passes them to Spark as **values**, never pasted into the SQL text.
+- **`sql = '''...'''`**: three **single** quotes make a "literal" string, so backslashes stay exactly as typed. With `"..."` quotes, `\` is an escape character and Windows paths change. A test covers this.
+- **The SQL is the same logic as your stages**, written as one query. `WITH dns AS (...)` and `office AS (...)` are named steps (CTEs). `GROUP BY ALL` groups by every column that isn't a count. `make_dt_interval(0, 0, 0, :window_seconds)` means "`window_seconds` seconds".
+- **It uses shared views** made by the loader: `lkp_office_apps`, `lkp_allowed_domains`, `proc_start` (one row per process start) and `net_out` (outbound connections only). That keeps every file short.
+
+A hunt file looks the same but has no alert rules: any columns, any shape. `hunts/hunt_domain_pivot.toml`:
+```toml
+id = "hunt_domain_pivot"
+title = "Everything the processes that looked up a domain did next"
+version = 1
+description = "Pivot from a domain to the processes that resolved it, then list their events in time order."
+
+[params]
+domain = "www.mediafire.com"
+
+[query]
+sql = '''
+WITH who AS (
+    SELECT DISTINCT computer, process_guid
+    FROM sysmon_silver
+    WHERE event_code = 22 AND query_name_lc = lower(:domain)
+)
+SELECT s.event_time, s.computer, s.event_code, s.image_name, s.query_name,
+       s.dest_ip, s.dest_port, s.target_filename, s.target_object
+FROM sysmon_silver s
+JOIN who USING (computer, process_guid)
+WHERE s.event_code IN (1, 3, 11, 13, 22)
+ORDER BY s.event_time
+'''
+```
+
+### 4c. What each part of `usecases.py` does
+
+| Part | What it does | Why |
+|---|---|---|
+| `BASE_DIR`, `DETECTIONS_DIR`, ... | folders next to `usecases.py` | works even if the notebook is started from another folder (tested) |
+| `ALERT_COLUMNS` | the 9 columns every detection must return | Part 3 builds one alert table for all rules |
+| `load_folder()` | reads every `*.toml` and **checks** it: required fields, `id` = file name, no duplicate ids, allowed severity and status, every `:param` declared | a typo fails at once, not as a quietly wrong result |
+| `PARAM` and `_sql_without_strings()` | find `:name` inputs, ignoring text inside quotes | `'::ffff:'` and `'C:\'` are not inputs (tested) |
+| `catalog()` | one table of every use case | "what do we have?" in one line |
+| `register_building_blocks()` | makes `lkp_<file>` (always one column, `value`), `proc_start`, `net_out` | short rule files; one lookup format (see edge factor F1) |
+| `run_detection()` | runs one file and checks it returns exactly `ALERT_COLUMNS`. Adds `rule_id`, `rule_version`, `title`, `severity`, `attack`, `status` | every alert says which rule and version made it |
+| `run_detections()` | runs every active file. A broken file goes into `errors`, and the rest still run. `strict=True` (used in tests) stops at the first error | one bad file doesn't hide all other alerts |
+| `run_hunt()` | runs one hunt with inputs. Unknown input names are refused. `save_dir=` stores Parquet plus `meta.json` (inputs, SQL, version, rows, time) in a **new** time-stamped folder | results can be reused, and later explained |
+| `load_saved_hunt()` | reads the latest (or a chosen) saved run back | "use it whenever required" |
+| `save_hunt()` | stores a new query as a hunt file. **Never overwrites**; deletes the file again if it doesn't load | ad-hoc question → reusable, reviewable file |
+
+### 4d. Rules for adding a new use case
+
+1. Copy a file, change `id` (= new file name), `title`, `description`, the SQL, and `expected_on_sample`.
+2. Start with `status = "experimental"`. Move to `production` only after you've checked its alerts (det_003 shows why: all 6 alerts come from a normal installer).
+3. Lists go in `lookups/*.txt`, not inside the SQL.
+4. Run the tests. `test_each_detection_gives_its_expected_count_on_the_sample` checks the new file automatically.
+5. To change a rule: edit the file and raise `version`. Don't make a copy.
+
+---
+
+## Step 5. Notebook cells (Part 2 section)
+
+Do Step 4 first: Cell A imports `usecases`. Put these under `## Part 2: Detection Engineering`, in this order. Before each code cell, add a **short markdown cell in your own words** (I give the idea; you write it).
 
 **First, a markdown cell at the top of Part 2:**
 - **Hypothesis:** an Office program (Word, Excel, ...) looks up a domain that is not a known Microsoft domain, because a malicious document makes it fetch something.
 - **Approach:** start from Splunk's published rule for this exact case (*Windows Spearphishing Attachment Connect To None MS Office Domain*: Event 22, Office program, not an Office domain). Then add: process context (Event 1), connection proof (Event 3), and safer matching (lower-case names, renamed programs, true sub-domains only).
 - **Why not `query_name = 'www.mediafire.com'`:** that only finds what I already know. Attackers change domains easily (Pyramid of Pain). The rule must find the **behavior**.
+- **Design:** three layers that must agree: step-by-step SQL (to show the reasoning), a tested Python function, and a detection library where every rule and hunt is a reviewed TOML file.
 
 ### Cell A: setup (helper + lookup tables)
-*Markdown above it (your words):* Setup: one helper that checks each step's row count, and two lookup tables (Office programs, allowed Microsoft domains) taken from the module so the SQL and the function use the same lists.
+*Markdown above it (your words):* Setup: load the shared lookups (lookups/*.txt) through the library, so the step-by-step SQL, the detection files and the tests use the same lists. Plus one helper that checks each step's row count.
 ```python
-# Part 2 setup: one helper + two small lookup tables.
-# The lookups come from the module, so the SQL below and detect_office_dns() use the SAME lists.
-from sysmon_pipeline import OFFICE_APPS, ALLOW_SUFFIXES
+# Part 2 setup: shared lookups + one helper.
+# register_building_blocks() reads lookups/*.txt into views lkp_<file> (one column: value), plus
+# proc_start and net_out. The SQL below, the detection files and the tests all use the SAME lists.
+import usecases as uc
+uc.register_building_blocks(spark, df_silver)
 
 WINDOW_SECONDS = 60   # a connection counts as "after the lookup" if it starts within 60 s
 
@@ -265,16 +408,12 @@ def stage(view, sql, expected, cols="*", order_by=None, n=20):
     spark.sql(show_sql).show(n, truncate=False)
     assert got == expected, f"{view}: expected {expected} rows, got {got}"
 
-spark.createDataFrame([(a.lower(),) for a in OFFICE_APPS], "app STRING") \
-     .createOrReplaceTempView("lkp_office_apps")
-spark.createDataFrame([(s.lower(),) for s in ALLOW_SUFFIXES], "suffix STRING") \
-     .createOrReplaceTempView("lkp_allowed_domains")
 spark.table("lkp_allowed_domains").show()
 ```
 **Expected:**
 ```
 +-------------------+
-|             suffix|
+|              value|
 +-------------------+
 |         office.com|
 |         office.net|
@@ -293,10 +432,10 @@ spark.sql("""
 SELECT d.image_name,
        d.query_name,
        COUNT(DISTINCT d.computer, d.event_record_id) AS lookups,
-       MAX(w.suffix) IS NULL                          AS non_microsoft
+       MAX(w.value) IS NULL                          AS non_microsoft
 FROM sysmon_silver d
 LEFT JOIN lkp_allowed_domains w
-       ON d.query_name_lc = w.suffix OR endswith(d.query_name_lc, concat('.', w.suffix))
+       ON d.query_name_lc = w.value OR endswith(d.query_name_lc, concat('.', w.value))
 WHERE d.event_code = 22
 GROUP BY d.image_name, d.query_name
 ORDER BY non_microsoft DESC, d.image_name, d.query_name
@@ -322,7 +461,7 @@ SELECT d.image_name, d.query_name, d.event_time AS lookup_time, p.event_time AS 
        CAST(round((unix_millis(d.event_time) - unix_millis(p.event_time)) / 1000.0, 3) AS DOUBLE)
            AS seconds_after_open
 FROM sysmon_silver d
-JOIN lkp_office_apps a ON d.image_name = a.app
+JOIN lkp_office_apps a ON d.image_name = a.value
 JOIN sysmon_silver p
   ON p.event_code = 1 AND p.computer = d.computer AND p.process_guid = d.process_guid
 WHERE d.event_code = 22
@@ -366,16 +505,16 @@ p2_s1_dns: 16 rows (expected 16) -> OK   (then 16 lookups: 8 winword.exe, 4 offi
 # so a renamed WINWORD.EXE is still caught. LEFT JOINs: no rows are lost by the joins themselves.
 stage("p2_s2_office", """
 SELECT d.*,
-       CASE WHEN a.app IS NOT NULL THEN 'image' ELSE 'original_file_name' END AS matched_by
+       CASE WHEN a.value IS NOT NULL THEN 'image' ELSE 'original_file_name' END AS matched_by
 FROM p2_s1_dns d
 LEFT JOIN lkp_office_apps a
-       ON d.image_name = a.app
+       ON d.image_name = a.value
 LEFT JOIN (SELECT DISTINCT s.computer, s.process_guid
            FROM sysmon_silver s
-           JOIN lkp_office_apps o ON lower(s.original_file_name) = o.app
+           JOIN lkp_office_apps o ON lower(s.original_file_name) = o.value
            WHERE s.event_code = 1) r
        ON d.computer = r.computer AND d.process_guid = r.process_guid
-WHERE a.app IS NOT NULL OR r.process_guid IS NOT NULL
+WHERE a.value IS NOT NULL OR r.process_guid IS NOT NULL
 """, expected=8, cols="event_time, image_name, query_name, matched_by", order_by="event_time")
 ```
 **Expected:**
@@ -394,8 +533,8 @@ stage("p2_s3_unusual", """
 SELECT d.*
 FROM p2_s2_office d
 LEFT ANTI JOIN lkp_allowed_domains w
-       ON d.query_name_lc = w.suffix
-       OR endswith(d.query_name_lc, concat('.', w.suffix))
+       ON d.query_name_lc = w.value
+       OR endswith(d.query_name_lc, concat('.', w.value))
 """, expected=1, cols="event_time, image_name, query_name, query_ips")
 ```
 **Expected:**
@@ -546,7 +685,7 @@ print("NOT(...) keeps a NULL-domain row:", spark.sql(
     "SELECT COUNT(*) FROM (SELECT CAST(NULL AS STRING) AS q) WHERE NOT endswith(q, '.office.com')").first()[0])
 print("anti-join keeps a NULL-domain row:", spark.sql("""
     SELECT COUNT(*) FROM (SELECT CAST(NULL AS STRING) AS q) d
-    LEFT ANTI JOIN lkp_allowed_domains w ON d.q = w.suffix OR endswith(d.q, concat('.', w.suffix))""").first()[0])
+    LEFT ANTI JOIN lkp_allowed_domains w ON d.q = w.value OR endswith(d.q, concat('.', w.value))""").first()[0])
 ```
 **Expected:**
 ```
@@ -555,6 +694,113 @@ Splunk-style allowlist result: 1 row(s)
 endswith('notoffice.com', '.office.com') -> False
 NOT(...) keeps a NULL-domain row: 0
 anti-join keeps a NULL-domain row: 1
+```
+
+### Cell K: the use-case library - what do we have?
+*Markdown above it (your words):* The detection library: detections and hunts live as files. What do we have, and what inputs does each take?
+```python
+# Detections and hunts live as files in detections/ and hunts/ (TOML), read by usecases.py.
+# The catalog lists them: status, severity, MITRE ATT&CK, and the inputs (params) each one takes.
+uc.catalog(spark).show(truncate=False)
+```
+**Expected:**
+```
+kind       id                                      status        severity  attack                params
+detection  det_001_office_dns_non_ms               production    medium    T1566.001, T1204.002  {"window_seconds": 60}
+detection  det_002_run_key_write                   production    low       T1547.001             {}
+detection  det_003_network_from_user_writable_dir  experimental  low       T1105, T1071          {}
+hunt       hunt_dns_by_process                     -             -                               {}
+hunt       hunt_domain_pivot                       -             -                               {"domain": "www.mediafire.com"}
+(after Cell O has run once, also: hunt  hunt_office_children ... {"parent_pattern": "%winword.exe"})
+```
+
+### Cell L: run every detection file
+*Markdown above it (your words):* Run every detection file at once. Same columns for every rule, so Part 3 builds the alert table once. Broken files are reported, not hidden.
+```python
+# One call runs every active detection. All return the SAME columns, so Part 3 can build the
+# alert table once for all rules. A broken file is reported in `errors`, not hidden.
+alerts, errors = uc.run_detections(spark)
+print("broken files:", errors)
+assert not errors, errors
+
+alerts.groupBy("rule_id", "status", "severity") \
+      .agg(F.count("*").alias("alerts"), F.sum(F.col("confirmed").cast("int")).alias("confirmed")) \
+      .orderBy("rule_id").show(truncate=False)
+alerts.select("rule_id", "event_time", "image", "evidence", "confirmed") \
+      .orderBy("rule_id", "event_time").show(truncate=60)
+```
+**Expected:**
+```
+broken files: []
+rule_id                                 status        severity  alerts  confirmed
+det_001_office_dns_non_ms               production    medium    1       1
+det_002_run_key_write                   production    low       2       NULL
+det_003_network_from_user_writable_dir  experimental  low       6       NULL
+then 9 alert rows: mediafire (true); msiexec + an Office add-in writing Run keys;
+6 connections from C:\Temp\OfficeSetup.exe (a normal installer -> why det_003 is experimental)
+```
+
+### Cell M: three methods, one answer
+*Markdown above it (your words):* Three methods, one answer: the detection file must match the step-by-step SQL (and so the tested function).
+```python
+# The detection FILE must give the same result as the step-by-step SQL (and so as the function, Cell H).
+from_file = (alerts.filter("rule_id = 'det_001_office_dns_non_ms'")
+                   .select("event_time", "computer", "event_record_id", F.col("user").alias("proc_user"),
+                           F.col("evidence").alias("query_name"), F.col("confirmed").alias("connected")))
+from_sql = df_detections.select("event_time", "computer", "event_record_id", "proc_user",
+                                "query_name", "connected")
+only_file, only_sql = from_file.exceptAll(from_sql).count(), from_sql.exceptAll(from_file).count()
+print("rows only in file:", only_file, "| rows only in SQL:", only_sql)
+assert (only_file, only_sql) == (0, 0), "detection file and SQL disagree"
+print("Detection file, step-by-step SQL and detect_office_dns() agree.")
+```
+**Expected:**
+```
+rows only in file: 0 | rows only in SQL: 0
+Detection file, step-by-step SQL and detect_office_dns() agree.
+```
+
+### Cell N: hunts - run, save, reuse
+*Markdown above it (your words):* Hunts: a baseline, then a pivot from the suspicious domain. Save the result so it can be reused and explained later.
+```python
+# Hunt 1: baseline. What does normal DNS look like? (non-Microsoft first)
+uc.run_hunt(spark, "hunt_dns_by_process").show(truncate=False)
+
+# Hunt 2: pivot from the suspicious domain to everything those processes did. SAVE the result:
+# each run gets its own time-stamped folder in output/hunts (never overwritten) with meta.json.
+pivot = uc.run_hunt(spark, "hunt_domain_pivot", {"domain": "www.mediafire.com"}, save_dir="output/hunts")
+pivot.groupBy("event_code").count().orderBy("event_code").show()
+
+saved, meta = uc.load_saved_hunt(spark, "hunt_domain_pivot", "output/hunts")   # latest saved run
+print("saved run:", meta["run_at_utc"], "| params:", meta["params"], "| rows:", meta["rows"])
+```
+**Expected:**
+```
+hunt_dns_by_process: 14 rows (oneclient.sfx.ms and www.mediafire.com first: non_microsoft = true)
+pivot by event_code:  1 -> 1 | 3 -> 46 | 11 -> 2 | 13 -> 17 | 22 -> 8      (74 rows)
+saved run: <UTC time stamp> | params: {'domain': 'www.mediafire.com'} | rows: 74
+```
+
+### Cell O: store a new query as a hunt, then reuse it
+*Markdown above it (your words):* Turn an ad-hoc question into a stored, reusable hunt file. Here: did Word start any other program?
+```python
+# An ad-hoc question becomes a stored, reusable hunt file (hunts/hunt_office_children.toml).
+# save_hunt never overwrites, so only create it if it isn't there yet (safe to Run All again).
+import os
+if not os.path.exists(os.path.join(uc.HUNTS_DIR, "hunt_office_children.toml")):
+    uc.save_hunt("hunt_office_children", "Programs started by an Office app", """
+SELECT event_time, computer, parent_image, image, command_line
+FROM sysmon_silver
+WHERE event_code = 1 AND lower(parent_image) LIKE :parent_pattern
+ORDER BY event_time""", description="Office starting other programs (macro -> cmd/powershell pattern).",
+        params={"parent_pattern": "%winword.exe"})   # broad on purpose: a hunt explores, a detection must be exact
+
+children = uc.run_hunt(spark, "hunt_office_children")
+print("programs started by Word:", children.count())
+```
+**Expected:**
+```
+programs started by Word: 0      <- Word started no other program here (blind spot D1: not the macro -> PowerShell pattern)
 ```
 
 ---
@@ -573,9 +819,9 @@ anti-join keeps a NULL-domain row: 1
 
 ---
 
-## Step 5. Edge factors: what can go wrong, and what proves it's handled
+## Step 6. Edge factors: what can go wrong, and what proves it's handled
 
-**How to read this table:** "Handled" means a test fails if someone breaks it. "Blind spot" means the rule **cannot** see it. You don't fix those; you **write them down** (Step 7). Saying "my rule can't see X, and here's what would" is a strong answer in an interview.
+**How to read this table:** "Handled" means a test fails if someone breaks it. "Blind spot" means the rule **cannot** see it. You don't fix those; you **write them down** (Step 8). Saying "my rule can't see X, and here's what would" is a strong answer in an interview.
 
 ### A. Matching the program
 
@@ -643,21 +889,46 @@ anti-join keeps a NULL-domain row: 1
 | E3 | Mac-only Java path | Step 0 |
 | E4 | Times shown in your local timezone (IST) | `configure_spark()` sets UTC |
 | E5 | Running a cell twice stacks results | `CREATE OR REPLACE` views (tested: second run is the same) |
-| E6 | `LIKE` with Windows backslashes errors in Spark SQL | never use `LIKE` on paths. Use `image_name` or `contains()` |
+| E6 | a backslash in a `LIKE` pattern (`'%\\Temp\\%'`) errors in Spark SQL | no backslashes in `LIKE` patterns; use `image_name` or `contains()`. (Cell O's `'%winword.exe'` has none, and it's a broad hunt, not a detection) |
+
+### F. The use-case library
+
+| # | Edge case | What goes wrong | How it's handled | Proved by |
+|---|---|---|---|---|
+| F1 | A lookup view is replaced by one with **different column names** | views built on it break (`w.suffix cannot be resolved`). **I reproduced this**: the old cells used `app` / `suffix`, the library uses `value` | one format: every `lkp_*` view has one column, `value`. Cell A loads the lookups **through the library** | Cells A–O run twice with no error |
+| F2 | Backslash in a TOML `"..."` string | Windows path silently changes | SQL goes in `'''...'''` (literal) strings | `test_backslashes_survive_in_literal_strings_only` |
+| F3 | Typo in an input name (`domian`) | input ignored, default used without warning | refused, with the allowed names | `test_unknown_hunt_parameter_is_refused` |
+| F4 | `:name` used in the SQL but not declared in `[params]` | Spark error at run time | refused when the file is loaded | `test_parameter_used_but_not_declared_is_refused` |
+| F5 | `'::ffff:'` or `'C:\'` inside quotes | mistaken for an input | text inside quotes is ignored | `test_colons_inside_text_are_not_parameters` |
+| F6 | Input contains SQL (`x' OR '1'='1`) | SQL injection | inputs are passed as values (Spark named parameters) | `test_parameter_is_a_value_not_sql` |
+| F7 | One broken file | all alerts lost | reported in `errors`, the rest still run; tests use `strict=True` | `test_one_broken_detection_does_not_stop_the_others` |
+| F8 | A detection returns other columns | alert table breaks | refused | `test_wrong_output_columns_are_refused` |
+| F9 | `id` ≠ file name, duplicate id, missing field | alerts carry wrong rule names | refused when loading | 3 tests |
+| F10 | `lookups/*.txt` and `OFFICE_APPS` / `ALLOW_SUFFIXES` drift apart | file and function disagree | a test compares them | `test_lookup_files_match_the_module_lists` |
+| F11 | Notebook started from another folder | files not found | folders are relative to `usecases.py` | `test_default_folders_work_from_any_working_folder` |
+| F12 | Saving the same hunt again, or Run All again | old result overwritten | each run gets a new time-stamped folder; `save_hunt` never overwrites | `test_saved_hunt_can_be_read_back_with_its_parameters`, `test_new_query_can_be_stored_but_never_overwritten` |
+| F13 | Saved results hold real log data | leak through git | `output/` in `.gitignore` | Step 4a |
+| F14 | Python older than 3.11 | `ModuleNotFoundError: No module named 'tomllib'` | check `python --version` | Step 4a |
+| F15 | Anyone who can edit `hunts/` can run any SQL on the data | misuse | treat files as code: review in git, never load files from untrusted places | — (process) |
+| F16 | Every Run All saves another hunt result | `output/` grows | by design (keeps history); delete old run folders when done | — |
+| F17 | A new rule moved to `production` too early | analysts flooded with noise | start `experimental`; det_003 shows why (6 alerts, all a normal installer) | — (process) |
 
 ---
 
-## Step 6. Testing strategy: 7 layers
+## Step 7. Testing strategy: 8 layers
 
 | Layer | What | Where | Result |
 |---|---|---|---|
-| 1. Unit tests | tiny fake events, one behavior per test | `tests/` | 43 OK |
+| 1. Unit tests | tiny fake events, one behavior per test | `tests/` | 61 OK (43 pipeline + 18 library) |
 | 2. Edge-case tests | the 11 new tests (Step 3) | `tests/` | included above |
 | 3. Real-data tests | the whole real file → exactly 1 alert with known values | `tests/` | 2.668 s, 443, 342184 |
 | 4. Notebook asserts | every stage checks its row count and stops if wrong | `stage()` helper | 16 → 8 → 1 → 1 → 1 → 1 |
-| 5. Two methods agree | step-by-step SQL vs the Python function, `exceptAll` both ways | Cell H | 0 / 0 |
+| 5. Three methods agree | step-by-step SQL vs the Python function (Cell H) vs the detection file (Cell M), `exceptAll` both ways | Cells H, M | 0 / 0 both |
 | 6. Break it on purpose | plant a bug, see that a test fails, undo it | by hand | 10 of 10 caught (below) |
 | 7. Fresh run | Restart kernel → Run All, twice; same output | notebook | — |
+| 8. File checks | every detection and hunt file is checked when loaded; each detection's `expected_on_sample` is tested; the loader's safety rules are tested (F2–F12) | `tests/test_usecases.py` | 18 OK |
+
+**Scope, to be honest:** I did the break-it check (layer 6) on `detect_office_dns()`. I didn't do it on the library; its 18 tests were written for each rule in section F.
 
 **Layer 6 in detail: does each test really guard something?** I made 10 copies of the function, each with one bug, and ran all tests on each:
 
@@ -682,7 +953,7 @@ anti-join keeps a NULL-domain row: 1
 
 ---
 
-## Step 7. Write-up: markdown cell at the end of Part 2 (Palantir ADS headings, in your own words)
+## Step 8. Write-up: markdown cell at the end of Part 2 (Palantir ADS headings, in your own words)
 
 **ADS** (Alerting and Detection Strategy, from Palantir) is a standard way to document a detection. Use its headings; keep each to 1–3 sentences.
 
@@ -698,27 +969,30 @@ anti-join keeps a NULL-domain row: 1
     **What would prove it:** the `.doc` itself (its `.rels` file) or proxy logs showing the URL fetched. Neither is in the data.
 - **Strategy abstract:** Event 22 (DNS) → Office program → not on the allowlist → add context from Event 1 → proof from Event 3 within 60 s.
 - **Technical context:** Event 22 has no user, hash or command line, so join Event 1 on `computer` + `process_guid`. `initiated = true` means outbound. Order by `event_time` (when it happened), not `logged_time` (when Windows wrote it).
-- **Blind spots and assumptions:** section D of Step 5 (D1–D8).
+- **Blind spots and assumptions:** section D of Step 6 (D1–D8).
 - **False positives:** documents with legitimate outside links or images, add-ins, Microsoft domains not on the list (example in this data: `oneclient.sfx.ms`). Tuning: add a domain only after review, never user-content services.
-- **Validation:** 43 unit tests (11 for edge cases), the real-file test, stage counts 16 → 8 → 1, SQL vs function = 0 / 0, 10 of 10 planted bugs caught.
+- **Validation:** 61 tests (43 pipeline, including 11 edge cases, plus 18 library), the real-file test, stage counts 16 → 8 → 1, three methods agree (SQL, function, detection file), 10 of 10 planted bugs caught.
 - **Priority:** Splunk ships the basic rule as *Hunting* (too noisy to alert on alone). Connection proof, process context and timing make it alert-worthy. Severity is set in Part 3.
 - **Response:** who (user, host, logon id), what (document path from the command line, parent `explorer.exe`, Word's hash), where to (domain, IPs, port 443), when (2.668 s after open). Next steps: proxy logs for the full URL; collect `C:\Temp\asyncrat\loader\asyncrat.doc`; search other hosts for the same domain; check what 7-Zip extracted at 11:29:57.
+- **How it scales (design):** the rule also lives as `detections/det_001_office_dns_non_ms.toml` in a small use-case library. Rules and hunts are reviewed files with metadata (status, severity, ATT&CK, expected count), run by one tested loader, and hunt results are saved with the inputs that produced them. It's the same idea as Elastic's detection-rules (TOML) and Sigma (YAML). Next step: convert to or from Sigma to share rules with other tools.
 
 ---
 
-## Step 8. Final checks (in this order)
+## Step 9. Final checks (in this order)
 
-- [ ] `python -m unittest discover -s tests -v` → **43 OK**
-- [ ] Notebook: **Kernel → Restart → Run All** → every stage says `OK`, Cell H says `0 | 0`
+- [ ] `python -m unittest discover -s tests -v` → **61 OK**
+- [ ] `.gitignore` has `output/`, and `git status` doesn't list `output/`
+- [ ] Cell O created `hunts/hunt_office_children.toml`: commit it with the other library files
+- [ ] Notebook: **Kernel → Restart → Run All** → every stage says `OK`; Cells H and M say `0 | 0`; Cell L says `broken files: []`
 - [ ] Run All a **second time** → same output
 - [ ] No stale outputs (search the saved notebook for `54`)
 - [ ] Markdown above every code cell is in **your words**
-- [ ] AI-usage log: what Claude proposed (min_by, seconds_after_open, edge tests, the test-helper fix, T1221 as "likely"), what you checked yourself, what Claude got wrong earlier (for example the "7 unknown DNS rows" claim, which was really 1)
+- [ ] AI-usage log: what Claude proposed (min_by, seconds_after_open, edge tests, the test-helper fix, T1221 as "likely", the TOML use-case library and its loader), what you checked yourself, what Claude got wrong earlier (for example the "7 unknown DNS rows" claim, which was really 1)
 - [ ] **Before any push:** the repo is **public**, and Rearc's README says the quest must not be shared. Make it **private** first.
 
 ---
 
-## 9. Questions you may get in the interview (short answers)
+## 10. Questions you may get in the interview (short answers)
 
 | Question | Answer |
 |---|---|
@@ -731,27 +1005,35 @@ anti-join keeps a NULL-domain row: 1
 | How do you know your tests work? | I planted 10 bugs; each made a test fail. One planted bug passed at first, which showed a missing test (NULL domain), so I added it. |
 | What can't your rule see? | Child processes, direct-IP connections, DNS cache or DoH, allowlisted file-sharing. Each one has a rule that would catch it. |
 | Is it T1221? | Likely, from the log file name and the 2.668 s timing. Not proven without the document or proxy logs. |
+| Why store rules as files, not functions? | Rules change more often than code. A file is data: easy to review, versioned in git, checked when loaded, and it carries the metadata an alert needs (severity, ATT&CK, status). The loader is code, written and tested once. |
+| Why TOML? | Built into Python 3.11+ (nothing to install), clear multi-line strings, and Elastic stores its rules this way. Literal `'''` strings keep Windows backslashes as typed. |
+| Isn't loading SQL from files dangerous? | The files are code: reviewed in git and only loaded from the repo. User inputs go to Spark as values, never pasted into SQL (tested with an injection string). |
+| det_002 and det_003 alert on normal software. Why keep them? | They show the library works for other attack patterns. Their alerts here are benign (msiexec, OfficeSetup), which is why det_003 is `experimental`. Tuning needs normal (baseline) data. |
 | What would you do with more time? | Benign baseline data to measure false alerts; Sigma-format rules; proxy logs; a rule for Office child processes. |
 
 ---
 
-## 10. What I verified and what I didn't
+## 11. What I verified and what I didn't
 
-**Verified (on a copy of your code, pyspark 4.3.0, Linux):** 43/43 tests; 10/10 planted bugs caught; all notebook cells twice on the real data (same results); SQL vs function 0/0; the Java fix starts Spark when the Mac path doesn't exist.
+**Verified (on a copy of your code, pyspark 4.3.0, Python 3.13, Linux):** 61/61 tests; 10/10 planted bugs caught in `detect_office_dns()`; all 17 notebook cells twice on the real data (same results); SQL vs function vs detection file 0/0; replacing a lookup view with other column names breaks views built on it (F1, reproduced); the Java fix starts Spark when the Mac path doesn't exist.
 
 **Not verified:**
 - your Mac (Java 21, your pyspark version), and the devcontainer image (Spark 4.0.3). The functions used (`min_by`, `unix_millis`, `endswith`) exist in Spark 3.3+, so they should work, but I didn't run them there.
 - that new Outlook runs as `olk.exe` (A5)
-- T1221 (an inference, see Step 7)
+- your Mac's Python version (the library needs 3.11+)
+- T1221 (an inference, see Step 8)
 - that Splunk built this dataset to test this exact rule (a strong inference from the Attack Range host name and the `asyncrat` story)
 
 ---
 
-## 11. Sources
+## 12. Sources
 
 - Splunk: [Windows Spearphishing Attachment Connect To None MS Office Domain](https://research.splunk.com/endpoint/1cb40e15-cffa-45cc-abbd-e35884a49766), [Spearphishing Attachments story](https://research.splunk.com/stories/spearphishing_attachments/)
 - SigmaHQ (mirror): [Office Application Initiated Network Connection To Non-Local IP](https://detection.fyi/sigmahq/sigma/windows/network_connection/net_connection_win_office_outbound_non_local_ip)
 - Elastic: [Suspicious MS Office Child Process](https://www.elastic.co/guide/en/security/current/suspicious-ms-office-child-process.html)
 - Palantir: [Alerting and Detection Strategy framework](https://github.com/palantir/alerting-detection-strategy-framework)
 - MITRE ATT&CK: [T1566.001](https://attack.mitre.org/techniques/T1566/001/), [T1204.002](https://attack.mitre.org/techniques/T1204/002/), [T1221](https://attack.mitre.org/techniques/T1221/)
+- Elastic: [detection-rules repository (rules stored as TOML files)](https://github.com/elastic/detection-rules)
+- TOML: [v1.0.0 spec, strings (literal vs basic)](https://toml.io/en/v1.0.0#string); Python: [tomllib](https://docs.python.org/3/library/tomllib.html)
+- Spark: [`SparkSession.sql` with `args` (parameterized queries)](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.sql.html)
 - Spark: [`first` (non-deterministic)](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.first.html), [`min_by`](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.min_by.html)
