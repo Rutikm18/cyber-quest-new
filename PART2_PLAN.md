@@ -379,6 +379,8 @@ ORDER BY s.event_time
 
 ## Step 5. Notebook cells (Part 2 section)
 
+> **Update:** these cells are now **already in `template_notebook.ipynb` on `main`**, with short starter markdown above each one. Pull, then run them one by one and **rewrite the markdown in your own words**. The code below is the same as in the notebook, so you can read it here.
+
 Do Step 4 first: Cell A imports `usecases`. Put these under `## Part 2: Detection Engineering`, in this order. Before each code cell, add a **short markdown cell in your own words** (I give the idea; you write it).
 
 **First, a markdown cell at the top of Part 2:**
