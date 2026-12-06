@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 output/
+# secrets (e.g. URLHAUS_AUTH_KEY): never commit
+.env
