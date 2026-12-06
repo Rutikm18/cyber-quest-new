@@ -29,21 +29,21 @@ python -m unittest discover -s tests        # 84 tests
 | `alerting.py` | Part 3: OCSF, alert table, threat intel, confidence score |
 | `tests/` | 84 unit tests (no network) |
 
-## Approach
+---
 
-I ran the quest as a hypothesis-driven hunt that ends in a production detection, using the **PEAK** framework (Splunk SURGe). The detection itself is written up with **Palantir ADS** (Alerting and Detection Strategy) in notebook Part 2.
+# A. How I built it
 
-| Phase | Part | Question | Output |
+I ran the quest as a hypothesis-driven hunt that ends in a production detection, using the **PEAK** framework (Splunk SURGe). The detection is written up with **Palantir ADS** (Alerting and Detection Strategy) in notebook Part 2.
+
+| PEAK phase | Quest part | Question | Output |
 |---|---|---|---|
-| **1. Prepare** | 1 | Can I trust the data, and does it hold what the hypothesis needs? | `sysmon_silver`: clean, validated events |
-| **2. Execute** | 2 | Is the hypothesis true, and can I detect it reliably? | rule `det_001` and its alert |
-| **3. Act** | 3 | What does an analyst need to act on it? | OCSF alert table + threat intel + confidence score |
+| Prepare | Part 1 | Can I trust the data, and does it hold what the hypothesis needs? | `sysmon_silver`: clean, validated events |
+| Execute | Part 2 | Is the hypothesis true, and can I detect it reliably? | rule `det_001` and its alert |
+| Act | Part 3 | What does an analyst need to act on it? | OCSF alert table + threat intel + confidence score |
 
 Throughout: look at the data before deciding, check claims against primary sources, and test every behaviour (then break the code on purpose to test the tests).
 
----
-
-## Phase 1: Prepare (Part 1)
+## Part 1: Load and parse (Prepare)
 
 **Goal:** a clean, trusted dataset that contains the evidence the hypothesis needs.
 
@@ -64,17 +64,15 @@ Throughout: look at the data before deciding, check claims against primary sourc
 | DNS `QueryResults` | IPs | `::ffff:1.2.3.4;` (Event 3 stores `1.2.3.4`) | cleaned to plain IPs, so the join works |
 | Event 22 | complete | no user, command line or hash | joined to the process start |
 
----
-
-## Phase 2: Execute (Part 2)
+## Part 2: Detection engineering (Execute)
 
 **Goal:** an actionable rule that finds this attack, nothing else, and attacks like it.
 
 | Step | What I did | Why | Result |
 |---|---|---|---|
-| Baseline first | analytics: DNS lookups by program; seconds after the Office app started | see normal before writing a rule | Word: 8 lookups, 7 Microsoft + `www.mediafire.com` at 2.7 s (the Microsoft ones spread from 2.1 s to 54 s) |
+| Baseline first | analytics: DNS lookups by program; seconds after the Office app started | see normal before writing a rule | only one Office lookup outside Microsoft (see B2, B3) |
 | Behaviour, not domain | alert when an Office app resolves a domain **not on the Microsoft allowlist**; MediaFire is never named | domains are cheap to change (Pyramid of Pain); this catches new ones | 1 match |
-| Add context | join the process start on `computer + process_guid` | analyst needs user, document, parent, hash | user `Administrator`, document `asyncrat.doc` |
+| Add context | join the process start on `computer + process_guid` | analyst needs user, document, parent, hash | user, document, parent and hash on the alert |
 | Proof step | same process → outbound connection to an IP **this** lookup returned, within 60 s → `confirmed`, severity Medium → High | a lookup alone is noisy (Splunk ships the basic rule as Hunting) | confirmed, 5 ms later |
 | Rules as files | each rule is one TOML file: SQL, status, severity, ATT&CK, ADS, `expected_on_sample`; shared logic written once as views | reviewed in git like code; the same file runs in the notebook, the tests and a job | 2 extra rules kept `experimental`: on the sample they fire only on installers |
 | Validate | the real sample must give exactly 1 alert; small example logs that must and must not alert | the sample has one attack; edge cases need their own logs | tests + notebook assertion |
@@ -90,11 +88,7 @@ Throughout: look at the data before deciding, check claims against primary sourc
 | no `QueryStatus` filter | a failed lookup to an attacker domain still matters |
 | SharePoint, OneDrive **not** allowlisted | attackers host payloads on trusted services |
 
-**Response** (in every alert): scope user/host/document/time → if confirmed, block the domain → pivot on the process (here: 46 connections to 17 IPs, **no child processes**) → check other hosts for the domain → collect the document and the extracted archive.
-
----
-
-## Phase 3: Act (Part 3)
+## Part 3: Additional steps (Act)
 
 **Goal:** turn the detection into an alert an analyst can triage, share and trust.
 
@@ -117,7 +111,7 @@ Throughout: look at the data before deciding, check claims against primary sourc
 | URLhaus lists the host / host on a blocklist | +25 / +10, × source reliability (Admiralty **B** = 0.8) × 0.5 on shared services |
 | not listed, no key, error | 0, never negative: a clean answer is not proof of safety |
 
-Bands: under 40 Low, 40–69 Medium, 70+ High. The rule's points are SQL conditions in its TOML file, so tuning is a reviewed file change.
+Bands: under 40 Low, 40–69 Medium, 70+ High.
 
 **Safe by design:**
 - **What leaves:** only domain evidence is sent outside; host and user names stay inside.
@@ -127,12 +121,80 @@ Bands: under 40 Low, 40–69 Medium, 70+ High. The rule's points are SQL conditi
 
 ---
 
+# B. How I analysed this hypothesis
+
+The hypothesis says an Office app, opened from a phishing attachment, makes a suspicious web call that Sysmon DNS logging (forwarded by Cribl) can show. I answered it with one question per step. Each step names the notebook cell that holds its evidence (cell numbers are from **Kernel → Restart & Run All**).
+
+### B1. Can I trust the data?
+- **Cell:** Part 1 parse cell `[4]`, `validate_silver(df_silver, strict=True)`
+- **Finding:** 28,017 rows, 0 problems: no parse failures, no missing times, no unknown event codes, no duplicates, no missing required fields for any event type.
+
+![B1: data-quality report](evidence/b1-data-quality.png)
+
+### B2. Which programs looked up which domains?
+- **Cell:** 2.5 A1 `[8]`, `hunt_dns_by_process`
+- **Finding:** 14 program/domain pairs, all on the workstation. Only 2 are not on the Microsoft allowlist:
+  - **Word → `www.mediafire.com`**;
+  - `svchost.exe` → `oneclient.sfx.ms`, a documented OneDrive update address from a program that is not an Office app, so it is out of scope.
+
+![B2: DNS baseline by program](evidence/b2-dns-baseline.png)
+
+### B3. When did Word make that lookup?
+- **Cell:** 2.5 A2 `[9]`, `hunt_office_dns_timing`
+- **Finding:** 2.7 s after Word started, among its first three lookups, while the document was loading. Word's other seven lookups, all to Microsoft, ran from 2.1 s to 54 s.
+
+![B3: Office lookup timing](evidence/b3-timing.png)
+
+### B4. Did Word actually connect to it?
+- **Cell:** 2.6 detection rule `[10]`, `det_001`
+- **Finding:** yes, the alert is `confirmed`:
+  - **connections:** 3 to the returned IPs, the first 5 ms after the lookup, to `104.16.54.48:443`;
+  - **who and what:** user `Administrator`; document `C:\Temp\asyncrat\loader\asyncrat.doc`; parent `explorer.exe`, so the user opened it;
+  - **Word itself:** SHA-256 `D2E8…323D`.
+
+![B4: detection result](evidence/b4-detection.png)
+
+### B5. Does the rule find this and nothing else?
+- **Cells:** 2.7 validation `[11]`; 2.12 rule library `[13]`
+- **Finding:** exactly 1 alert, and the assertion passes. The two experimental rules fire only on the Teams, OneDrive and Office installers, which is why they stay out of production.
+
+![B5: validation and rule library](evidence/b5-validation.png)
+
+### B6. What else did the Word process do?
+- **Cell:** 2.11 response pivot R1 `[12]`, `hunt_process_activity`
+- **Finding:**
+  - 46 connections to 17 IPs, 8 DNS lookups, 17 registry writes;
+  - 2 file writes (Word's recent-files shortcut `asyncrat.doc.LNK`) and 113 deletions of its own temp and cache files;
+  - **0 child processes:** no sign of a macro launching a shell in this window.
+
+![B6: response pivot](evidence/b6-pivot.png)
+
+### B7. Where did the document come from?
+- **Source:** data profiling in Part 1. No notebook cell shows this.
+- **Finding:** at 11:29:57, 14 s before Word opened the document, 7-Zip (`7zG.exe`) extracted files into `C:\Temp\asyncrat\loader\`. That is consistent with an archive delivered as an attachment. The archive's name is not logged, and there are no email logs, so delivery by email is inferred, not shown.
+
+### B8. What does the analyst receive?
+- **Cells:** 3.2 alert table `[15]`, 3.3 threat intel `[16]`, 3.4 confidence `[17]`
+- **Finding:**
+  - **the alert:** `ALERT-000001`, with who, what, when and the numbered next steps;
+  - **threat intel:** the URLhaus verdict for `www.mediafire.com`;
+  - **confidence:** 75 (30 base + 25 proof + 10 timing + 10 file-sharing domain), plus any threat-intel points.
+
+![B8a: alert row](evidence/b8a-alert.png)
+![B8b: threat intel](evidence/b8b-threat-intel.png)
+![B8c: confidence reasons and queue](evidence/b8c-confidence.png)
+
+### Verdict
+The hypothesis is **supported**. An Office document opened by the user made Word resolve a public file-sharing domain and connect to it within seconds, which is the behaviour the hypothesis predicts. The phishing email itself is not in the data.
+
+---
+
 ## Validation
 
 | Check | Covers | Result |
 |---|---|---|
 | Unit tests (Python 3.10 and 3.13) | parser, quality gate, every rule on the sample and on edge-case logs, OCSF fields, ids, score bands and cap, threat intel with faked answers | 84 pass |
-| Planted bugs | broke the code one place at a time, after a clean baseline run | 83 planted; every one that applied was caught after adding the one missing test it revealed |
+| Planted bugs | broke the code one place at a time, after a clean baseline run | every planted bug that applied was caught, after adding the one missing test the first run revealed |
 | Notebook assertions | detection result, data quality | stop the run on any change |
 
 ## Limits and next steps
@@ -153,5 +215,5 @@ I used **Claude (Claude Code)** as a pair programmer and research assistant. I s
 |---|---|
 | **Example instructions** | "Before implementing anything, do research, verify, find the best option, then implement." · "Ask me before any design decision. Say clearly what you changed and what you did not verify." · "I must be able to explain every line in the interview." |
 | **Helped with** | research on how vendors detect this; checking claims against primary sources (OCSF schema, Sysmon DNS codes, URLhaus API, Splunk/Elastic docs); PySpark/SQL; tests; planted-bug runs; notebook text |
-| **Got wrong (caught)** | reported "25 of 25 bugs caught" while its test runner was broken; fixed with a mandatory clean baseline, and the re-run exposed a real test gap · `least(100, NULL)` = 100 in Spark rated unscored rules High; caught by a test · claimed Splunk CIM has no alert model; removed · a field miscount, a duplicate-column join crash, local time instead of UTC |
+| **Got wrong (caught)** | reported "25 of 25 bugs caught" while its test runner was broken; fixed with a mandatory clean baseline, and the re-run exposed a real test gap · `least(100, NULL)` = 100 in Spark rated unscored rules High; caught by a test · claimed Splunk CIM has no alert model; removed · a Spark window that moved all alerts into one partition (warning noise); replaced · a field miscount, a duplicate-column join crash, local time instead of UTC |
 | **Verified myself** | event counts, the Word timeline, every number in this document against the notebook output |
