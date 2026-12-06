@@ -35,7 +35,6 @@ import urllib.parse
 import urllib.request
 
 import pyspark.sql.functions as F
-from pyspark.sql import Window
 
 from usecases import CONFIDENCE_POINTS, DETECTIONS_DIR, rule_table
 
@@ -159,12 +158,12 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR, firs
         raise ValueError(f"first_number must be a whole number from 1, got {first_number!r}")
     created = created_time or datetime.datetime.now(datetime.timezone.utc)
     created_ms = int(created.timestamp() * 1000)
-    a = alerts.join(F.broadcast(rule_table(spark, folder)), "rule_id", "left")
-    is_domain = F.col("evidence_type") == "domain"
     same_event_key = F.sha2(F.concat_ws("|", "rule_id", "computer", F.col("event_record_id").cast("string")), 256)
-    # event order, then rule + host + record id: the same input always gets the same numbers
-    order = Window.orderBy("event_time", "rule_id", "computer", "event_record_id")
-    alert_id = F.format_string(ALERT_ID_FORMAT, F.row_number().over(order) + (first_number - 1))
+    a = (alerts.withColumn("_key", same_event_key)
+               .join(F.broadcast(rule_table(spark, folder)), "rule_id", "left"))
+    a = a.join(F.broadcast(_alert_numbers(spark, a, first_number)), "_key", "left")
+    is_domain = F.col("evidence_type") == "domain"
+    alert_id = F.format_string(ALERT_ID_FORMAT, F.col("_number"))
     return a.select(
         F.lit(2004).alias("class_uid"), F.lit("Detection Finding").alias("class_name"),
         F.lit(2).alias("category_uid"), F.lit("Findings").alias("category_name"),
@@ -179,7 +178,7 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR, firs
         F.format_string("%s: %s on %s, user %s", "title", "evidence", "computer",
                         F.coalesce("user", F.lit("unknown"))).alias("message"),
         F.struct(
-            alert_id.alias("uid"), same_event_key.alias("uid_alt"), F.col("title").alias("title"), F.col("goal").alias("desc"),
+            alert_id.alias("uid"), F.col("_key").alias("uid_alt"), F.col("title").alias("title"), F.col("goal").alias("desc"),
             F.struct(F.col("rule_id").alias("uid"), F.col("title").alias("name"),
                      F.lit(1).alias("type_id"), F.lit("Rule").alias("type"),
                      F.col("rule_version").cast("string").alias("version"),
@@ -210,6 +209,17 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR, firs
         F.struct(F.col("details").alias("rule_columns"),                # the rule's own triage columns (JSON)
                  F.struct(F.col("confidence_base").alias("base"),       # how the score was made
                           F.col("confidence_points").alias("points")).alias("confidence")).alias("unmapped"))
+
+
+def _alert_numbers(spark, alerts, first_number):
+    """One number per alert (by its same-event key), counted from first_number in event order, then
+    rule + host + record id: the same input always gets the same numbers.
+    Numbered here, in Python, not with a Spark window: a window over ALL rows moves them into one
+    partition (Spark warns). Alerts are few by design, so only their keys are read, once, like a
+    database sequence giving ids on insert."""
+    rows = alerts.select("_key").orderBy("event_time", "rule_id", "computer", "event_record_id").collect()
+    keys = list(dict.fromkeys(r["_key"] for r in rows))          # each key once, first position kept
+    return spark.createDataFrame([(k, n) for n, k in enumerate(keys, first_number)], "_key string, _number int")
 
 
 def _confidence_columns(base, points):
