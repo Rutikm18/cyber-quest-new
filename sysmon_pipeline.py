@@ -1,10 +1,11 @@
-"""Reusable Sysmon-via-Cribl pipeline: bronze -> silver -> validate -> detect.
+"""Reusable Sysmon-via-Cribl pipeline: bronze -> silver -> validate.
 
 Layers
   bronze  load_bronze()        raw lines, untouched, plus lineage columns
   silver  parse_sysmon()       parsed + cleaned columns (config-driven)
   check   validate_silver()    data-quality report (optionally stops the run)
-  detect  detect_office_dns()  Office app -> DNS lookup to a non-allowlisted domain
+
+Detections and analytics run on silver from files (detections/, hunts/), through usecases.py.
 
 To support a new field, add ONE line to RAW_FIELD_MAP. Nothing else changes.
 Scope: Sysmon only. A different log type needs its own field maps.
@@ -54,11 +55,6 @@ EXPECTED_FIELDS = {
     18: ["pipe_name"],
     22: ["process_guid", "image", "query_name"],
 }
-OFFICE_APPS = ["winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe",
-               "onenote.exe", "msaccess.exe", "mspub.exe", "visio.exe"]
-# Suffix allowlist. Review it: user-content services (sharepoint, onedrive,
-# blob storage) are NOT here on purpose, because attackers host files there.
-ALLOW_SUFFIXES = ["office.com", "office.net", "microsoft.com", "microsoftonline.com"]
 
 
 class DataQualityError(Exception):
@@ -185,64 +181,3 @@ def validate_silver(df, expected_fields=EXPECTED_FIELDS, known=KNOWN_EVENT_CODES
     if strict and rep["problems"]:
         raise DataQualityError("; ".join(rep["problems"]))
     return rep
-
-
-# ------------------------------------------------------------------ 5. DETECT
-def detect_office_dns(silver, office_apps=OFFICE_APPS, allow_suffixes=ALLOW_SUFFIXES,
-                      window_seconds=60):
-    """Office app resolves a domain that is not allowlisted.
-
-    - Office app is matched by program path OR by the OriginalFileName recorded
-      at process start (Event 1), so a renamed binary is still caught.
-    - Allowlist matches the domain itself or a true sub-domain ('.office.com'),
-      so 'notoffice.com' is NOT treated as allowed.
-    - 'connected' = the process opened an OUTBOUND connection (Event 3, Initiated=true)
-      to one of the resolved IPs within `window_seconds` after the lookup.
-    """
-    apps = [a.lower() for a in office_apps]
-    name = F.coalesce(F.col("query_name_lc"), F.lit(""))
-    allowed = F.lit(False)
-    for s in allow_suffixes:
-        allowed = allowed | (name == s) | name.endswith("." + s)
-
-    dns = (silver.filter((F.col("event_code") == 22) & ~allowed)
-                 .select("computer", "event_record_id", "process_guid", "process_id", "event_time",
-                         "image", "image_name", "query_name", "query_ips")
-                 .withColumn("dns_id", F.monotonically_increasing_id()))
-    proc = (silver.filter(F.col("event_code") == 1).dropDuplicates(["computer", "process_guid"])
-                  .select("computer", "process_guid", F.col("event_time").alias("proc_start_time"),
-                          F.col("user").alias("proc_user"),
-                          F.lower("original_file_name").alias("orig_name"), "logon_id",
-                          "command_line", "parent_image", "parent_command_line",
-                          "sha256", "current_directory", "integrity_level"))
-    net = (silver.filter((F.col("event_code") == 3) & (F.col("initiated") == True))  # noqa: E712
-                 .select(F.col("computer").alias("n_computer"), F.col("process_guid").alias("n_guid"),
-                         F.col("dest_ip").alias("n_ip"), F.col("dest_port").alias("n_port"),
-                         F.col("event_time").alias("net_time")))
-
-    j = dns.join(proc, ["computer", "process_guid"], "left")
-    by_path = F.col("image_name").isin(apps)
-    by_orig = F.col("orig_name").isin(apps)
-    j = (j.filter(by_path | by_orig)
-          .withColumn("matched_by", F.when(by_path, "image").otherwise("original_file_name"))
-          # how long after the Office program started did it make this lookup? (null if no Event 1)
-          .withColumn("seconds_after_open", F.round(
-              F.expr("(unix_millis(event_time) - unix_millis(proc_start_time)) / 1000.0"), 3)
-              .cast("double")))   # plain number (the division gives a DECIMAL)
-    j = j.join(net, (j.computer == net.n_computer) & (j.process_guid == net.n_guid)
-                    & F.expr("array_contains(query_ips, n_ip)")
-                    & (net.net_time >= j.event_time)
-                    & F.expr(f"net_time <= event_time + INTERVAL {int(window_seconds)} SECONDS"),
-               "left")
-    keep = ["event_time", "computer", "event_record_id", "proc_user", "logon_id", "process_id", "image",
-            "matched_by", "proc_start_time", "seconds_after_open",
-            "query_name", "query_ips",
-            "command_line", "parent_image", "parent_command_line", "sha256",
-            "current_directory", "integrity_level"]
-    return (j.groupBy("dns_id")
-             .agg(*[F.first(c).alias(c) for c in keep],
-                  F.count("n_ip").alias("connections_after_lookup"),
-                  F.min("net_time").alias("first_connection"),
-                  F.min_by("n_port", "net_time").alias("dest_port"))  # port of the EARLIEST connection
-             .withColumn("connected", F.col("connections_after_lookup") > 0)
-             .drop("dns_id").orderBy("event_time"))

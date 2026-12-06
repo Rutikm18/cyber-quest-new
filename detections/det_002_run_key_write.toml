@@ -1,6 +1,6 @@
 id = "det_002_run_key_write"
 title = "Autostart (Run / RunOnce) registry value set"
-version = 2
+version = 3
 status = "experimental"          # not tuned: on the sample it fires only on normal installers
 severity = "low"
 attack = ["T1547.001"]
@@ -26,13 +26,12 @@ response = [
 
 [query]
 sql = '''
-SELECT r.event_time, r.computer,
-       coalesce(p.user, r.user) AS user, r.image, p.command_line,
-       concat(r.target_object, ' = ', coalesce(r.details, '')) AS evidence,
+SELECT e.event_time, e.computer,
+       coalesce(e.proc_user, e.user) AS user, e.image, e.proc_command_line AS command_line,
+       concat(e.target_object, ' = ', coalesce(e.details, '')) AS evidence,
        CAST(NULL AS BOOLEAN) AS confirmed,
-       r.process_guid, r.event_record_id
-FROM sysmon_silver r
-LEFT SEMI JOIN lkp_run_keys k ON contains(lower(r.target_object), k.value)
-LEFT JOIN proc_start p ON p.computer = r.computer AND p.process_guid = r.process_guid
-WHERE r.event_code = 13
+       e.process_guid, e.event_record_id
+FROM event_context e
+LEFT SEMI JOIN lkp_run_keys k ON contains(lower(e.target_object), k.value)
+WHERE e.event_code = 13
 '''

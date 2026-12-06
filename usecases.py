@@ -5,6 +5,7 @@
     hunts/*.toml        ANALYTICS queries (hunting, baselines, response pivots): any output shape,
                         optional inputs in [params].
     lookups/*.txt       shared lists (one value per line, '#' = comment) -> view lkp_<file name>
+    BUILDING_BLOCKS     shared views (below), written once and used by many files, like Splunk macros
 
 The Office/DNS hypothesis is ONE use case (det_001 plus the hunts it uses). A new use case = a new file.
 The files hold DATA (SQL, metadata, docs). This module is the only CODE, and it is tested once.
@@ -13,6 +14,7 @@ Reads TOML with tomllib (standard library from Python 3.11); on Python 3.10 it u
 Choose from code:
     catalog(spark)                           what exists
     describe(id) / get_sql(id)               read a use case: its documentation / its SQL
+                                             (get_sql also shows a building block, e.g. "dns_lookup")
     run_detection(spark, "det_...")          one rule, with all its columns
     run_detections(spark)                    every 'production' rule -> one alert table
     run_detections(spark, select=[ids])      only these rules (an experimental rule runs when named)
@@ -47,6 +49,8 @@ SEVERITIES = {"low", "medium", "high"}
 STATUSES = {"experimental", "production", "deprecated"}
 DEFAULT_STATUSES = ("production",)                  # what runs when nothing is chosen
 PREFIX = {"detection": "det_", "hunt": "hunt_"}      # the id says which kind it is
+# Optional in a rule file: severity_if_confirmed = "high" raises the severity of an alert whose
+# confirmed = true (the same idea as Elastic's severity override from an event field).
 REQUIRED = {
     "detection": {"id", "title", "version", "status", "severity", "attack", "expected_on_sample",
                   "ads", "query"},
@@ -81,6 +85,8 @@ def _check_detection(name, uc):
         raise UseCaseError(f"{name}: severity must be one of {sorted(SEVERITIES)}")
     if uc["status"] not in STATUSES:
         raise UseCaseError(f"{name}: status must be one of {sorted(STATUSES)}")
+    if uc.get("severity_if_confirmed", uc["severity"]) not in SEVERITIES:
+        raise UseCaseError(f"{name}: severity_if_confirmed must be one of {sorted(SEVERITIES)}")
     attack = uc["attack"]
     if not isinstance(attack, list) or not attack or not all(
             isinstance(a, str) and ATTACK_ID.fullmatch(a) for a in attack):
@@ -162,8 +168,10 @@ def catalog(spark, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
     rows = []
     for kind, folder in (("detection", detections_dir), ("hunt", hunts_dir)):
         for uc in load_folder(folder, kind):
-            rows.append((kind, uc["id"], uc["title"], uc.get("status", "-"), uc.get("severity", "-"),
+            rows.append((kind, uc["id"], uc["title"], uc.get("status", "-"), _severity_text(uc),
                          ", ".join(uc.get("attack", [])), json.dumps(uc.get("params", {})), uc["version"]))
+    for name, (title, _sql) in BUILDING_BLOCKS.items():
+        rows.append(("building block", name, title, "-", "-", "", "{}", 1))
     return spark.createDataFrame(rows, "kind STRING, id STRING, title STRING, status STRING, severity STRING, "
                                        "attack STRING, params STRING, version INT")
 
@@ -175,6 +183,14 @@ def _block(heading, value):
                         for v in value]
 
 
+def _severity_text(uc):
+    if "severity" not in uc:
+        return "-"
+    if "severity_if_confirmed" in uc:
+        return f"{uc['severity']} ({uc['severity_if_confirmed']} if confirmed)"
+    return uc["severity"]
+
+
 def describe(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
     """A use case's documentation as text (for a rule: its ADS write-up). Use print(describe(id))."""
     kind, uc = _find(uc_id, detections_dir, hunts_dir)
@@ -182,7 +198,7 @@ def describe(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
                        for k, v in uc.get("params", {}).items()) or "none"
     lines = [f"{uc['id']} (version {uc['version']}): {uc['title']}"]
     if kind == "detection":
-        lines += [f"Status: {uc['status']} | Severity: {uc['severity']} | ATT&CK: {', '.join(uc['attack'])}",
+        lines += [f"Status: {uc['status']} | Severity: {_severity_text(uc)} | ATT&CK: {', '.join(uc['attack'])}",
                   f"Inputs: {inputs} | Alerts expected on the sample: {uc['expected_on_sample']}"]
         for k in ADS_FIELDS:
             lines += _block(k.replace("_", " ").capitalize(), uc["ads"][k])
@@ -192,16 +208,66 @@ def describe(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
 
 
 def get_sql(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
-    """The SQL stored in a use-case file."""
+    """The SQL of a use-case file, or of a building block (e.g. "dns_lookup")."""
+    if uc_id in BUILDING_BLOCKS:
+        return f"CREATE OR REPLACE TEMP VIEW {uc_id} AS{BUILDING_BLOCKS[uc_id][1].rstrip()}"
     return _find(uc_id, detections_dir, hunts_dir)[1]["query"]["sql"].strip()
 
 
 # ------------------------------------------------------------------ shared building blocks
+# Each piece of logic that several files need is written ONCE here, as a view (the same idea as
+# Splunk's macros, e.g. its Office-process macro). Order matters: a view can use the ones above it.
+# name: (what it is, SQL)
+BUILDING_BLOCKS = {
+    "proc_start": ("Process start (Event 1), one row per process", """
+SELECT computer, process_guid, event_time AS proc_start_time, user, command_line,
+       parent_image, sha256, lower(original_file_name) AS original_file_name_lc
+FROM (SELECT *, row_number() OVER (PARTITION BY computer, process_guid      -- one row per process,
+                                   ORDER BY event_time, event_record_id) AS rn  -- even if Event 1 repeats
+      FROM sysmon_silver WHERE event_code = 1)
+WHERE rn = 1
+"""),
+    "net_out": ("Outbound network connection (Event 3, initiated = true)", """
+SELECT computer, process_guid, event_time, dest_ip, dest_port
+FROM sysmon_silver
+WHERE event_code = 3 AND initiated = true
+"""),
+    "event_context": ("Every event + who started its process and how (from Event 1)", """
+SELECT e.*,
+       p.proc_start_time,
+       p.user         AS proc_user,
+       p.command_line AS proc_command_line,
+       p.parent_image AS proc_parent_image,
+       p.sha256       AS proc_sha256,
+       CAST(round((unix_millis(e.event_time) - unix_millis(p.proc_start_time)) / 1000.0, 3) AS DOUBLE)
+                      AS seconds_after_start,
+       -- Office app by file name, or by the name compiled into the file (a renamed WINWORD.EXE).
+       -- coalesce: a missing value gives false, never NULL (a NULL would be dropped by a filter)
+       coalesce(e.image_name IN (SELECT value FROM lkp_office_apps)
+                OR p.original_file_name_lc IN (SELECT value FROM lkp_office_apps), false)
+                      AS is_office_app
+FROM sysmon_silver e
+LEFT JOIN proc_start p                    -- LEFT: keep the event when its process start is missing
+       ON p.computer = e.computer AND p.process_guid = e.process_guid    -- PIDs are reused; GUIDs are not
+"""),
+    "dns_lookup": ("DNS lookup (Event 22) + process context + is the domain on the allowlist?", """
+SELECT e.*,
+       -- the domain itself or a TRUE sub-domain ('notoffice.com' is not 'office.com');
+       -- coalesce: a missing domain gives false, so it is reported, not silently dropped
+       coalesce(exists(a.domains, w -> e.query_name_lc = w OR endswith(e.query_name_lc, concat('.', w))),
+                false) AS is_allowed_domain
+FROM event_context e
+CROSS JOIN (SELECT collect_list(value) AS domains FROM lkp_allowed_domains) a   -- the list, as one row
+WHERE e.event_code = 22
+"""),
+}
+
+
 def register_building_blocks(spark, silver, lookups_dir=LOOKUPS_DIR):
-    """Views every use case can use, so each query stays short:
-    sysmon_silver, lkp_<file name> (one column: value), proc_start (one row per process),
-    net_out (outbound Event 3). Every lookup view has the SAME column name, `value`: replacing a
-    view with different columns breaks the views built on it."""
+    """Create the views every use case can use, so each query stays short:
+    sysmon_silver, lkp_<file name> (one column: value), then every view in BUILDING_BLOCKS.
+    Every lookup view has the SAME column name, `value`: replacing a view with different
+    columns breaks the views built on it."""
     silver.createOrReplaceTempView("sysmon_silver")
     for name in sorted(os.listdir(lookups_dir)):
         if name.endswith(".txt"):
@@ -209,18 +275,8 @@ def register_building_blocks(spark, silver, lookups_dir=LOOKUPS_DIR):
                 values = [ln.strip().lower() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
             spark.createDataFrame([(v,) for v in values], "value STRING") \
                  .createOrReplaceTempView("lkp_" + name[:-4])
-    spark.sql("""
-        CREATE OR REPLACE TEMP VIEW proc_start AS
-        SELECT computer, process_guid, event_time AS proc_start_time, user, command_line,
-               parent_image, sha256, lower(original_file_name) AS original_file_name_lc
-        FROM (SELECT *, row_number() OVER (PARTITION BY computer, process_guid
-                                           ORDER BY event_time, event_record_id) AS rn
-              FROM sysmon_silver WHERE event_code = 1)
-        WHERE rn = 1""")
-    spark.sql("""
-        CREATE OR REPLACE TEMP VIEW net_out AS
-        SELECT computer, process_guid, event_time, dest_ip, dest_port
-        FROM sysmon_silver WHERE event_code = 3 AND initiated = true""")
+    for name in BUILDING_BLOCKS:
+        spark.sql(get_sql(name))
 
 
 # ------------------------------------------------------------------ detection rules
@@ -235,8 +291,11 @@ def _run_rule(spark, rule, params=None):
     clash = [c for c in extras if c in RULE_INFO + ["details"]]
     if clash:
         raise UseCaseError(f"{rule['id']}: column name(s) {clash} are reserved")
+    severity = F.lit(rule["severity"])
+    if "severity_if_confirmed" in rule:      # NULL or false confirmed keeps the base severity
+        severity = F.when(F.col("confirmed"), F.lit(rule["severity_if_confirmed"])).otherwise(severity)
     info = [F.lit(rule["id"]).alias("rule_id"), F.lit(rule["version"]).alias("rule_version"),
-            F.lit(rule["title"]).alias("title"), F.lit(rule["severity"]).alias("severity"),
+            F.lit(rule["title"]).alias("title"), severity.alias("severity"),
             F.array(*[F.lit(a) for a in rule["attack"]]).alias("attack"),
             F.lit(rule["status"]).alias("status")]
     return df.select(*info, *ALERT_COLUMNS, *extras), extras

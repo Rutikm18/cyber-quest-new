@@ -1,6 +1,6 @@
 id = "det_003_network_from_user_writable_dir"
 title = "Program in a user-writable folder connected out"
-version = 2
+version = 3
 status = "experimental"          # not tuned: noisy on real networks
 severity = "low"
 attack = ["T1105", "T1071"]
@@ -27,13 +27,12 @@ response = [
 
 [query]
 sql = '''
-SELECT n.event_time, n.computer,
-       coalesce(p.user, n.user) AS user, n.image, p.command_line,
-       concat(n.dest_ip, ':', n.dest_port) AS evidence,
+SELECT e.event_time, e.computer,
+       coalesce(e.proc_user, e.user) AS user, e.image, e.proc_command_line AS command_line,
+       concat(e.dest_ip, ':', e.dest_port) AS evidence,
        CAST(NULL AS BOOLEAN) AS confirmed,
-       n.process_guid, n.event_record_id
-FROM sysmon_silver n
-LEFT SEMI JOIN lkp_user_writable_dirs d ON contains(lower(n.image), d.value)
-LEFT JOIN proc_start p ON p.computer = n.computer AND p.process_guid = n.process_guid
-WHERE n.event_code = 3 AND n.initiated = true
+       e.process_guid, e.event_record_id
+FROM event_context e
+LEFT SEMI JOIN lkp_user_writable_dirs d ON contains(lower(e.image), d.value)
+WHERE e.event_code = 3 AND e.initiated = true
 '''

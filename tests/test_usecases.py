@@ -1,22 +1,21 @@
-"""Tests for usecases.py (detection rules and analytics queries stored as files). Run from the repo folder:
+"""Tests for usecases.py and the use-case files (detection rules and analytics queries).
+Run from the repo folder:
 
     python -m unittest discover -s tests -v
+
+Each rule is tested the way detection teams test rules: small example logs that MUST alert
+(true positives) and logs that must NOT alert (true negatives), with the expected answer written
+in the test. There is one copy of the detection logic: the rule file.
 """
 import json
 import os
-import sys
 import tempfile
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import GUID, REAL_DATA, ROOT, WORD, SparkTestCase, ev1, ev3, ev22, line, sp
+import usecases as uc
 
-from pyspark.sql import SparkSession  # noqa: E402
-import sysmon_pipeline as sp  # noqa: E402
-import usecases as uc  # noqa: E402
 tomllib = uc.tomllib          # the same TOML reader the library uses (tomli on Python 3.10)
-from test_sysmon_pipeline import GUID, REAL_DATA, WORD, ev1, ev3, ev22, line  # noqa: E402
 
 DET_DIR = os.path.join(ROOT, "detections")
 HUNT_DIR = os.path.join(ROOT, "hunts")
@@ -61,14 +60,6 @@ class UseCaseFileTests(unittest.TestCase):
         self.assertGreater(len(uc.load_folder(DET_DIR, "detection")), 0)
         self.assertGreater(len(uc.load_folder(HUNT_DIR, "hunt")), 0)
 
-    def test_lookup_files_match_the_module_lists(self):
-        # two copies of a list drift apart over time; this test stops that
-        def read(name):
-            with open(os.path.join(LKP_DIR, name)) as f:
-                return [x.strip() for x in f if x.strip() and not x.startswith("#")]
-        self.assertEqual(read("office_apps.txt"), sp.OFFICE_APPS)
-        self.assertEqual(read("allowed_domains.txt"), sp.ALLOW_SUFFIXES)
-
     def test_missing_field_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             self.write(d, "hunt_x.toml", 'id = "hunt_x"\ntitle = "t"\n')
@@ -100,6 +91,12 @@ class UseCaseFileTests(unittest.TestCase):
             with self.assertRaisesRegex(uc.UseCaseError, "ATT&CK"):
                 uc.load_folder(d, "detection")
 
+    def test_bad_severity_if_confirmed_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            copy_rules(d, {DET_001 + ".toml": ('severity_if_confirmed = "high"', 'severity_if_confirmed = "urgent"')})
+            with self.assertRaisesRegex(uc.UseCaseError, "severity_if_confirmed"):
+                uc.load_folder(d, "detection")
+
     def test_parameter_used_but_not_declared_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             self.write(d, "hunt_x.toml", GOOD_HUNT.format(id="hunt_x", extra="", sql="SELECT :domain"))
@@ -124,9 +121,10 @@ class UseCaseFileTests(unittest.TestCase):
         for heading in ["Goal", "Strategy", "Technical context", "Blind spots", "False positives",
                         "Validation", "Priority", "Response"]:
             self.assertIn("\n" + heading + "\n", text)
-        self.assertIn("Status: production", text)
+        self.assertIn("Status: production | Severity: medium (high if confirmed)", text)
         self.assertIn("process_guid = '' (required)", uc.describe("hunt_process_activity"))
-        self.assertIn("FROM sysmon_silver", uc.get_sql(DET_001))
+        self.assertIn("FROM dns_lookup", uc.get_sql(DET_001))
+        self.assertTrue(uc.get_sql("dns_lookup").startswith("CREATE OR REPLACE TEMP VIEW dns_lookup AS"))
 
     def test_unknown_or_unprefixed_id_names_what_exists(self):
         with self.assertRaisesRegex(uc.UseCaseError, DET_001):     # the message lists the real ids
@@ -135,24 +133,16 @@ class UseCaseFileTests(unittest.TestCase):
             uc.get_sql("office_dns")
 
 
-class UseCaseRunTests(unittest.TestCase):
+class UseCaseRunTests(SparkTestCase):
     """Run the files with Spark on the sample data."""
 
     @classmethod
     def setUpClass(cls):
-        cls.spark = (SparkSession.builder.master("local[2]").appName("usecase-tests")
-                     .config("spark.ui.enabled", "false").config("spark.ui.showConsoleProgress", "false")
-                     .config("spark.sql.shuffle.partitions", "2").getOrCreate())
-        cls.spark.sparkContext.setLogLevel("ERROR")
-        sp.configure_spark(cls.spark)
+        super().setUpClass()
         if not os.path.exists(REAL_DATA):
             raise unittest.SkipTest("sample data file not present")
         cls.silver = sp.parse_sysmon(sp.load_bronze(cls.spark, REAL_DATA))
         uc.register_building_blocks(cls.spark, cls.silver, LKP_DIR)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.spark.stop()
 
     def ids(self, alerts):
         return sorted({r.rule_id for r in alerts.select("rule_id").collect()})
@@ -163,22 +153,25 @@ class UseCaseRunTests(unittest.TestCase):
             with self.subTest(rule=rule["id"]):
                 self.assertEqual(uc.run_detection(self.spark, rule["id"]).count(), rule["expected_on_sample"])
 
-    def test_det_001_file_agrees_with_the_tested_function(self):
-        cols = ["event_time", "computer", "event_record_id", "user", "query_name", "seconds_after_open",
-                "connections_after_lookup", "first_connection", "dest_port", "connected"]
-        a = (uc.run_detection(self.spark, DET_001)
-             .withColumnRenamed("evidence", "query_name").withColumnRenamed("confirmed", "connected").select(*cols))
-        b = sp.detect_office_dns(self.silver).withColumnRenamed("proc_user", "user").select(*cols)
-        self.assertEqual((a.exceptAll(b).count(), b.exceptAll(a).count()), (0, 0))
+    def test_det_001_finds_the_attack_in_the_sample_with_its_triage_details(self):
+        rows = uc.run_detection(self.spark, DET_001).collect()
+        self.assertEqual(len(rows), 1)                                   # the attack, and nothing else
+        r = rows[0]
+        self.assertEqual((r.evidence, r.confirmed, r.severity, r.user),
+                         ("www.mediafire.com", True, "high", "WIN-HOST-CTUS-A\\Administrator"))
+        self.assertIn("C:\\Temp\\asyncrat\\loader\\asyncrat.doc", r.command_line)
+        self.assertEqual((r.seconds_after_open, r.connections_after_lookup, r.dest_ip, r.dest_port, r.event_record_id),
+                         (2.668, 3, "104.16.54.48", 443, "342184"))
 
     def test_rule_output_is_rule_info_then_core_columns_then_its_own_columns(self):
         cols = uc.run_detection(self.spark, DET_001).columns
         self.assertEqual(cols[:len(uc.RULE_INFO) + len(uc.ALERT_COLUMNS)], uc.RULE_INFO + uc.ALERT_COLUMNS)
         self.assertIn("seconds_after_open", cols)
 
-    def test_a_shorter_window_parameter_changes_the_result(self):
+    def test_a_shorter_window_parameter_changes_the_result_and_the_severity(self):
         # the first connection came 5 ms after the lookup, so a 0-second window finds no proof
-        self.assertFalse(uc.run_detection(self.spark, DET_001, {"window_seconds": 0}).first().confirmed)
+        r = uc.run_detection(self.spark, DET_001, {"window_seconds": 0}).first()
+        self.assertEqual((r.confirmed, r.severity), (False, "medium"))  # not confirmed: base severity
 
     def test_wrong_output_columns_are_refused(self):
         rule = {"id": "det_x", "version": 1, "title": "t", "severity": "low", "attack": ["T1000"],
@@ -228,8 +221,9 @@ class UseCaseRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             copy_rules(d)
             with open(os.path.join(DET_DIR, DET_002 + ".toml")) as f:
-                broken = f.read().replace(DET_002, "det_009_broken").replace(
-                    "FROM sysmon_silver r", "FROM no_such_table r")
+                text = f.read()
+            self.assertIn("FROM event_context e", text)                    # the line we break
+            broken = text.replace(DET_002, "det_009_broken").replace("FROM event_context e", "FROM no_such_table e")
             with open(os.path.join(d, "det_009_broken.toml"), "w") as f:
                 f.write(broken)
             alerts, errors = uc.run_detections(self.spark, statuses=["production", "experimental"], folder=d)
@@ -252,7 +246,7 @@ class UseCaseRunTests(unittest.TestCase):
     def test_hunts_give_the_expected_results_on_the_sample(self):
         a1 = uc.run_hunt(self.spark, "hunt_dns_by_process")
         self.assertEqual(a1.count(), 14)
-        self.assertEqual(sorted((r.image_name, r.query_name) for r in a1.filter("NOT is_microsoft").collect()),
+        self.assertEqual(sorted((r.image_name, r.query_name) for r in a1.filter("NOT is_allowed_domain").collect()),
                          [("svchost.exe", "oneclient.sfx.ms"), ("winword.exe", "www.mediafire.com")])
         a2 = {r.query_name: r.seconds_after_open for r in uc.run_hunt(self.spark, "hunt_office_dns_timing").collect()}
         self.assertEqual((len(a2), a2["www.mediafire.com"]), (8, 2.668))
@@ -286,11 +280,12 @@ class UseCaseRunTests(unittest.TestCase):
             self.assertEqual((meta["params"], meta["rows"]), ({"domain": "WWW.MEDIAFIRE.COM"}, again.count()))
             self.assertEqual(again.count(), df.count())
 
-    def test_catalog_lists_every_use_case(self):
+    def test_catalog_lists_every_use_case_and_building_block(self):
         cat = uc.catalog(self.spark, DET_DIR, HUNT_DIR)
         toml_files = lambda d: len([f for f in os.listdir(d) if f.endswith(".toml")])  # noqa: E731
         self.assertEqual(cat.filter("kind = 'detection'").count(), toml_files(DET_DIR))
         self.assertEqual(cat.filter("kind = 'hunt'").count(), toml_files(HUNT_DIR))
+        self.assertEqual(cat.filter("kind = 'building block'").count(), len(uc.BUILDING_BLOCKS))
 
     def test_new_query_can_be_stored_but_never_overwritten(self):
         with tempfile.TemporaryDirectory() as d:
@@ -319,8 +314,8 @@ def _other_host(any_line):
 
 CHROME = "C:\\Program Files\\Google\\Chrome\\chrome.exe"
 LOOKUP = ev22(2, "evil.example", "::ffff:1.2.3.4;", t="2023-01-27 11:30:14.000")
-# name, fake log lines, rule inputs, expected [confirmed per alert]  (the expected values come from
-# the unit tests of detect_office_dns() in test_sysmon_pipeline.py)
+LATE = ev3(3, "1.2.3.4", t="2023-01-27 11:40:00.000")                 # 10 minutes after the lookup
+# name, fake log lines, rule inputs, expected `confirmed` of each alert ([] = must NOT alert)
 EDGE_CASES = [
     ("lookup_and_connection", [ev1(1), LOOKUP, ev3(3, "1.2.3.4")], None, [True]),
     ("microsoft_domain_any_case", [ev1(1), ev22(2, "ECS.Office.com"), ev22(3, "office.com")], None, []),
@@ -330,9 +325,8 @@ EDGE_CASES = [
     ("renamed_word", [ev1(1, image="C:\\Temp\\notes.exe"), ev22(2, "evil.example", image="C:\\Temp\\notes.exe")],
      None, [False]),
     ("no_process_start", [ev22(1, "evil.example")], None, [False]),
-    ("connection_10_min_later", [ev1(1), LOOKUP, ev3(3, "1.2.3.4", t="2023-01-27 11:40:00.000")], None, [False]),
-    ("connection_10_min_later_1h_window", [ev1(1), LOOKUP, ev3(3, "1.2.3.4", t="2023-01-27 11:40:00.000")],
-     {"window_seconds": 3600}, [True]),
+    ("connection_10_min_later", [ev1(1), LOOKUP, LATE], None, [False]),
+    ("connection_10_min_later_1h_window", [ev1(1), LOOKUP, LATE], {"window_seconds": 3600}, [True]),
     ("connection_at_window_end", [ev1(1), LOOKUP, ev3(3, "1.2.3.4", t="2023-01-27 11:31:14.000")], None, [True]),
     ("connection_just_after_window", [ev1(1), LOOKUP, ev3(3, "1.2.3.4", t="2023-01-27 11:31:14.001")], None,
      [False]),
@@ -340,56 +334,49 @@ EDGE_CASES = [
     ("connection_to_another_ip", [ev1(1), LOOKUP, ev3(3, "8.8.8.8")], None, [False]),
     ("inbound_connection", [ev1(1), LOOKUP, ev3(3, "1.2.3.4", initiated="false")], None, [False]),
     ("same_guid_other_host", [ev1(1), LOOKUP, _other_host(ev3(3, "1.2.3.4"))], None, [False]),
-    ("earliest_connection_gives_the_port", [ev1(1), LOOKUP, ev3(3, "1.2.3.4", t="2023-01-27 11:30:20.000"),
-                                            _port(ev3(4, "1.2.3.4"), "8443", "2023-01-27 11:30:15.000")],
-     None, [True]),
     ("ipv6_answer", [ev1(1), ev22(2, "evil.example", "2606:4700::6810:3630;"), ev3(3, "2606:4700::6810:3630")],
      None, [True]),
     ("cname_only_answer", [ev1(1), ev22(2, "evil.example", "type:  5 cdn.example.net;"), ev3(3, "1.2.3.4")],
      None, [False]),
-    ("trailing_dot_microsoft_domain", [ev1(1), ev22(2, "ecs.office.com.")], None, [False]),
+    ("trailing_dot_microsoft_domain", [ev1(1), ev22(2, "ecs.office.com.")], None, [False]),   # flagged, not missed
     ("missing_domain", [ev1(1), line(22, {"EventRecordID": "2", "UtcTime": "2023-01-27 11:30:14.000",
                                           "ProcessGuid": GUID, "Image": WORD})], None, [False]),
 ]
 
 
-class RuleFileEdgeCaseTests(unittest.TestCase):
-    """The rule FILE det_001 must give the same rows as the unit-tested detect_office_dns() on every
-    edge case, not only on the sample: the notebook runs the file, and the sample has no edge cases."""
+class RuleEdgeCaseTests(SparkTestCase):
+    """det_001 on small fake logs: one log per edge case the sample cannot show."""
 
-    COLS = ["event_time", "computer", "event_record_id", "user", "query_name", "seconds_after_open",
-            "connections_after_lookup", "first_connection", "dest_port", "connected"]
+    def alerts(self, lines, params=None):
+        uc.register_building_blocks(self.spark, self.silver(lines), LKP_DIR)
+        return uc.run_detection(self.spark, DET_001, params).orderBy("event_record_id").collect()
 
-    @classmethod
-    def setUpClass(cls):
-        cls.spark = (SparkSession.builder.master("local[2]").appName("rule-edge-tests")
-                     .config("spark.ui.enabled", "false").config("spark.ui.showConsoleProgress", "false")
-                     .config("spark.sql.shuffle.partitions", "2").getOrCreate())
-        cls.spark.sparkContext.setLogLevel("ERROR")
-        sp.configure_spark(cls.spark)
-        cls.tmp = tempfile.TemporaryDirectory()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.spark.stop()
-        cls.tmp.cleanup()
-
-    def test_rule_file_agrees_with_the_tested_function_on_every_edge_case(self):
+    def test_each_edge_case_alerts_or_not_as_expected(self):
         for name, lines, params, expected in EDGE_CASES:
             with self.subTest(case=name):
-                path = os.path.join(self.tmp.name, name + ".json")     # a new file per case (Spark reads lazily)
-                with open(path, "w") as f:
-                    f.write("\n".join(lines))
-                silver = sp.parse_sysmon(sp.load_bronze(self.spark, path))
-                uc.register_building_blocks(self.spark, silver, LKP_DIR)
-                rule = (uc.run_detection(self.spark, DET_001, params)
-                        .withColumnRenamed("evidence", "query_name").withColumnRenamed("confirmed", "connected")
-                        .select(*self.COLS))
-                func = (sp.detect_office_dns(silver, **(params or {}))
-                        .withColumnRenamed("proc_user", "user").select(*self.COLS))
-                self.assertEqual((rule.exceptAll(func).count(), func.exceptAll(rule).count()), (0, 0))
-                self.assertEqual([r.connected for r in rule.orderBy("event_record_id").collect()], expected)
+                self.assertEqual([r.confirmed for r in self.alerts(lines, params)], expected)
 
+    def test_alert_has_who_and_what_from_the_process_start(self):
+        r = self.alerts([ev1(1), LOOKUP, ev3(3, "1.2.3.4")])[0]
+        self.assertEqual((r.evidence, r.user, r.parent_image, r.office_app_sha256, r.severity),
+                         ("evil.example", "LAB\\Administrator", "C:\\Windows\\explorer.exe", "DDEEFF0011", "high"))
+
+    def test_missing_process_start_still_alerts_with_blank_context(self):
+        r = self.alerts([ev22(1, "evil.example")])[0]
+        self.assertEqual((r.evidence, r.user, r.seconds_after_open), ("evil.example", None, None))
+
+    def test_seconds_after_open_and_record_id(self):
+        r = self.alerts([ev1(1, t="2023-01-27 11:30:11.000"), ev22(2, "evil.example", t="2023-01-27 11:30:14.500")])[0]
+        self.assertEqual((r.seconds_after_open, r.event_record_id), (3.5, "2"))
+
+    def test_ip_and_port_come_from_the_earliest_connection(self):
+        r = self.alerts([ev1(1), LOOKUP, ev3(3, "1.2.3.4", t="2023-01-27 11:30:20.000"),     # port 443, later
+                         _port(ev3(4, "1.2.3.4"), "8443", "2023-01-27 11:30:15.000")])[0]   # port 8443, earlier
+        self.assertEqual((r.connections_after_lookup, r.dest_port), (2, 8443))
+
+    def test_cname_only_answer_has_no_ip_to_prove_a_connection(self):
+        r = self.alerts([ev1(1), ev22(2, "evil.example", "type:  5 cdn.example.net;"), ev3(3, "1.2.3.4")])[0]
+        self.assertEqual((r.query_ips, r.confirmed), ([], False))
 
 if __name__ == "__main__":
     unittest.main()

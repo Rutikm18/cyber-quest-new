@@ -1,8 +1,9 @@
 id = "det_001_office_dns_non_ms"
 title = "Office app resolved a non-Microsoft domain"
-version = 2
+version = 3
 status = "production"            # experimental | production | deprecated (only production runs by default)
 severity = "medium"              # low | medium | high
+severity_if_confirmed = "high"   # the Office app really connected to the domain
 attack = ["T1566.001", "T1204.002"]
 expected_on_sample = 1           # alerts on data/sysmon_spearphish_cribl.json (checked by the tests)
 
@@ -13,21 +14,21 @@ window_seconds = 60              # how long after the lookup a connection still 
 [ads]
 goal = "Find a Microsoft Office program that looks up a domain that is not a Microsoft domain: a sign that an opened attachment fetches something from the internet."
 strategy = "DNS lookups (Event 22) by an Office program (file name, or the original name of a renamed copy) to a domain that is not on lookups/allowed_domains.txt (the domain itself or a true sub-domain). Add who and what from the process start (Event 1). confirmed = the same process then connected out (Event 3) to an IP that lookup returned, within window_seconds."
-technical_context = "Joins use computer + process_guid (PIDs are reused). Times use event_time (when it happened), not logged_time (when Windows wrote it). query_ips = the DNS answers cleaned in Part 1. evidence = the domain."
+technical_context = "Built on the shared views dns_lookup (Office and allowlist flags) and net_out. Joins use computer + process_guid (PIDs are reused). Times use event_time (when it happened), not logged_time (when Windows wrote it). query_ips = the DNS answers cleaned in Part 1. evidence = the domain."
 blind_spots = [
     "a child process (macro -> PowerShell) makes the lookup",
     "a connection straight to an IP, with no DNS lookup",
     "DNS cache, DNS-over-HTTPS or a proxy resolves the name",
     "payload on an allowed service (SharePoint, OneDrive)",
-    "new Outlook (olk.exe) is not on the Office list: its process name is not checked yet",
+    "new Outlook runs as olk.exe, which is not on the Office list: a web-based mail client loads content from many domains, so it needs a baseline before it is added",
 ]
 false_positives = [
     "documents with legitimate outside content (images, links, partner templates)",
     "Office add-ins calling their vendor",
     "Microsoft domains missing from the allowlist: add one only after checking Microsoft owns it",
 ]
-validation = "1 alert on the sample (www.mediafire.com, confirmed). Agrees with the unit-tested detect_office_dns() in sysmon_pipeline.py, whose tests cover a renamed Word, a look-alike domain, a missing domain, an inbound connection, another IP, the window edge, a connection before the lookup, IPv6 and the same GUID on another host."
-priority = "Medium; High when confirmed = true. Splunk ships the basic rule (Office + non-Office domain) as Hunting because it is noisy alone: the connection proof, the process context and the timing make it alert-worthy."
+validation = "Unit tests (tests/test_usecases.py) run this file on small example logs that must alert and logs that must not: a renamed Word, a look-alike domain, a missing domain, an inbound connection, another IP, the window edges, a connection before the lookup, IPv6, the same GUID on another host. On the sample: expected_on_sample alerts."
+priority = "Medium; High when confirmed = true (severity_if_confirmed). Splunk ships the basic rule (Office + non-Office domain) as Hunting because it is noisy alone: the connection proof, the process context and the timing make it alert-worthy."
 response = [
     "scope: user, computer, document (command_line), event_time",
     "if confirmed: block the domain, consider isolating the host",
@@ -37,41 +38,31 @@ response = [
 ]
 
 # Literal string (three single quotes): backslashes are kept as typed, nothing is escaped.
-# Building blocks (usecases.register_building_blocks): sysmon_silver, proc_start, net_out, lkp_<lookup file>.
+# dns_lookup and net_out are shared building blocks: usecases.BUILDING_BLOCKS, or get_sql("dns_lookup").
 [query]
 sql = '''
-WITH suspicious_dns AS (        -- Event 22 by an Office app, to a domain that is not on the allowlist
-    SELECT d.event_time, d.computer, d.event_record_id, d.process_guid, d.image,
-           d.query_name, d.query_ips,
-           p.proc_start_time, p.user, p.command_line, p.parent_image, p.sha256
-    FROM sysmon_silver d
-    LEFT JOIN proc_start p                  -- LEFT: still alert when the process start is missing
-           ON p.computer = d.computer AND p.process_guid = d.process_guid
-    LEFT ANTI JOIN lkp_allowed_domains w    -- keeps a missing (NULL) domain too; NOT (...) would drop it
-           ON d.query_name_lc = w.value OR endswith(d.query_name_lc, concat('.', w.value))
-    WHERE d.event_code = 22
-      AND (d.image_name IN (SELECT value FROM lkp_office_apps)
-           OR p.original_file_name_lc IN (SELECT value FROM lkp_office_apps))
-)
-SELECT s.event_time, s.computer, s.user, s.image, s.command_line,
+SELECT s.event_time, s.computer,
+       coalesce(s.proc_user, s.user)     AS user,
+       s.image,
+       s.proc_command_line               AS command_line,
        s.query_name                      AS evidence,
        COUNT(n.dest_ip) > 0              AS confirmed,
        s.process_guid, s.event_record_id,
        -- this rule's own triage columns
-       s.parent_image,
+       s.proc_parent_image               AS parent_image,
        s.query_ips,
-       CAST(round((unix_millis(s.event_time) - unix_millis(s.proc_start_time)) / 1000.0, 3) AS DOUBLE)
-                                         AS seconds_after_open,
+       s.seconds_after_start             AS seconds_after_open,
        COUNT(n.dest_ip)                  AS connections_after_lookup,
        MIN(n.event_time)                 AS first_connection,
-       min_by(n.dest_ip,   n.event_time) AS dest_ip,
+       min_by(n.dest_ip,   n.event_time) AS dest_ip,      -- of the EARLIEST connection: same result every run
        min_by(n.dest_port, n.event_time) AS dest_port,
-       s.sha256                          AS office_app_sha256
-FROM suspicious_dns s
-LEFT JOIN net_out n                     -- outbound, same process, to a returned IP, within the window
-       ON  n.computer = s.computer AND n.process_guid = s.process_guid
+       s.proc_sha256                     AS office_app_sha256
+FROM dns_lookup s                        -- DNS lookups (Event 22) + process context + flags
+LEFT JOIN net_out n                      -- proof: outbound, same process, to an IP this lookup returned,
+       ON  n.computer = s.computer AND n.process_guid = s.process_guid     -- within the window after it
        AND array_contains(s.query_ips, n.dest_ip)
        AND n.event_time BETWEEN s.event_time AND s.event_time + make_dt_interval(0, 0, 0, :window_seconds)
-GROUP BY ALL
+WHERE s.is_office_app AND NOT s.is_allowed_domain
+GROUP BY ALL                             -- one row per lookup, however many connections followed
 ORDER BY s.event_time
 '''
