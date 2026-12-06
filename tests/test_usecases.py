@@ -97,6 +97,12 @@ class UseCaseFileTests(unittest.TestCase):
             with self.assertRaisesRegex(uc.UseCaseError, "severity_if_confirmed"):
                 uc.load_folder(d, "detection")
 
+    def test_bad_evidence_type_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            copy_rules(d, {DET_001 + ".toml": ('evidence_type = "domain"', 'evidence_type = "url"')})
+            with self.assertRaisesRegex(uc.UseCaseError, "evidence_type"):
+                uc.load_folder(d, "detection")
+
     def test_parameter_used_but_not_declared_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             self.write(d, "hunt_x.toml", GOOD_HUNT.format(id="hunt_x", extra="", sql="SELECT :domain"))
@@ -364,6 +370,11 @@ class RuleEdgeCaseTests(SparkTestCase):
     def test_missing_process_start_still_alerts_with_blank_context(self):
         r = self.alerts([ev22(1, "evil.example")])[0]
         self.assertEqual((r.evidence, r.user, r.seconds_after_open), ("evil.example", None, None))
+
+    def test_process_start_on_another_host_is_not_used(self):
+        # a GUID is unique on one host only: another host's process start must not give this lookup its context
+        r = self.alerts([_other_host(ev1(1)), ev22(2, "evil.example")])[0]
+        self.assertEqual((r.computer, r.user, r.seconds_after_open), ("host1", None, None))
 
     def test_seconds_after_open_and_record_id(self):
         r = self.alerts([ev1(1, t="2023-01-27 11:30:11.000"), ev22(2, "evil.example", t="2023-01-27 11:30:14.500")])[0]

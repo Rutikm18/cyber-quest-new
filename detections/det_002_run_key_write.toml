@@ -4,6 +4,7 @@ version = 3
 status = "experimental"          # not tuned: on the sample it fires only on normal installers
 severity = "low"
 attack = ["T1547.001"]
+evidence_type = "registry"
 expected_on_sample = 2
 
 [ads]

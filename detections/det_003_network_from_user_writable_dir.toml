@@ -4,6 +4,7 @@ version = 3
 status = "experimental"          # not tuned: noisy on real networks
 severity = "low"
 attack = ["T1105", "T1071"]
+evidence_type = "ip_port"
 expected_on_sample = 6
 
 [ads]

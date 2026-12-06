@@ -1,0 +1,299 @@
+"""Part 3: normalize to OCSF, package alerts, enrich them with threat intel.
+
+    register_ocsf_dns_activity(spark)       view ocsf_dns_activity: every DNS lookup (Sysmon Event 22)
+                                            as an OCSF DNS Activity event (class 4003)
+    package_alerts(spark, alerts)           the rows of run_detections() as OCSF Detection Findings
+                                            (class 2004): one alert row per detection
+    domains_to_check(findings)              the domains in the alerts (only "domain" evidence)
+    lookup_domains(domains)                 what URLhaus knows about each domain (key: URLHAUS_AUTH_KEY)
+    add_threat_intel(spark, findings, ti)   put those answers on the alerts (OCSF enrichments)
+    register_alert_table(spark, findings)   views: alert (OCSF) and alert_flat (one flat row per alert)
+
+Why OCSF: an open, vendor-neutral schema (Linux Foundation; used by AWS Security Lake and Splunk).
+One framework for the events (DNS Activity) and the alerts (Detection Finding). Class ids, field names
+and enum values are checked against the schema files of OCSF 1.10.0.
+Why Python here, when the rules are SQL files: this mapping is code, written once for every rule.
+"""
+import datetime
+import json
+import os
+import urllib.parse
+import urllib.request
+
+import pyspark.sql.functions as F
+
+from usecases import DETECTIONS_DIR, rule_table
+
+OCSF_VERSION = "1.10.0"
+SEVERITY_ID = {"low": 2, "medium": 3, "high": 4}             # OCSF: 1 Informational ... 5 Critical
+ANALYTIC_STATE = {"production": (1, "Active"), "experimental": (3, "Experimental")}   # OCSF analytic.state_id
+URLHAUS_HOST_API = "https://urlhaus-api.abuse.ch/v1/host/"
+URLHAUS_KEY_ENV = "URLHAUS_AUTH_KEY"
+ENRICHMENTS = ("array<struct<name:string, value:string, provider:string, type:string, "
+               "short_desc:string, src_url:string, created_time:bigint, data:string>>")
+
+
+# ------------------------------------------------------------------ shared pieces of both mappings
+def _ms(col):
+    """OCSF time: milliseconds since 1970-01-01 UTC."""
+    return F.unix_millis(col)
+
+
+def _lookup(col, mapping):
+    """col -> mapping[col] (NULL when the value is not in the mapping)."""
+    return F.try_element_at(F.create_map(*[F.lit(x) for pair in mapping.items() for x in pair]), col)
+
+
+def _last_part(col):
+    """The text after the last backslash: 'C:\\Office16\\WINWORD.EXE' -> 'WINWORD.EXE', 'LAB\\bob' -> 'bob'."""
+    return F.substring_index(col, "\\", -1)
+
+
+def _user(col):
+    """'DOMAIN\\name' -> OCSF user {name, domain}. NULL stays NULL."""
+    return F.when(col.isNotNull(), F.struct(
+        _last_part(col).alias("name"),
+        F.when(F.instr(col, "\\") > 0, F.substring_index(col, "\\", 1)).alias("domain")))
+
+
+def _process(image, guid, cmd_line, pid=None):
+    """OCSF process: name = the file name of the program path, uid = Sysmon's ProcessGuid."""
+    name = _last_part(image)
+    pid = F.lit(None).cast("int") if pid is None else pid
+    return F.struct(name.alias("name"), pid.alias("pid"), guid.alias("uid"), cmd_line.alias("cmd_line"),
+                    F.struct(image.alias("path"), name.alias("name")).alias("file"))
+
+
+def _device(computer):
+    return F.struct(computer.alias("hostname"), F.lit(0).alias("type_id"))   # type_id 0 = Unknown
+
+
+def _observables(*items):
+    """OCSF observables: (name, type_id, value) for each entity, so an analyst can pivot on it.
+    type_id from the schema: 1 Hostname, 2 IP Address, 4 User Name, 9 Process Name. NULL values are left out."""
+    return F.filter(F.array(*[F.struct(F.lit(n).alias("name"), F.lit(t).alias("type_id"),
+                                       v.cast("string").alias("value")) for n, t, v in items]),
+                    lambda o: o["value"].isNotNull())
+
+
+# ------------------------------------------------------------------ 3.1 normalized events
+def register_ocsf_dns_activity(spark):
+    """Every DNS lookup (Event 22) as an OCSF DNS Activity event, as the view ocsf_dns_activity.
+    Built on the shared view dns_lookup, which already holds the process start (user, command line)."""
+    status = F.col("query_status")
+    code = status.try_cast("int")
+    user = F.coalesce("proc_user", "user")
+    ips = F.coalesce("query_ips", F.array().cast("array<string>"))
+    df = spark.table("dns_lookup").select(
+        F.lit(4003).alias("class_uid"), F.lit("DNS Activity").alias("class_name"),
+        F.lit(4).alias("category_uid"), F.lit("Network Activity").alias("category_name"),
+        F.lit(1).alias("activity_id"), F.lit("Query").alias("activity_name"),
+        F.lit(400301).alias("type_uid"),                               # class_uid * 100 + activity_id
+        _ms(F.col("event_time")).alias("time"), F.col("event_time").alias("time_dt"),
+        F.lit(1).alias("severity_id"), F.lit("Informational").alias("severity"),
+        F.when(status == "0", 1).when(status.isNotNull(), 2).otherwise(0).alias("status_id"),
+        F.when(status == "0", "Success").when(status.isNotNull(), "Failure").otherwise("Unknown").alias("status"),
+        status.alias("status_code"),                                   # Sysmon QueryStatus as written
+        # Sysmon writes a DNS error as rcode + 9000 (9003 = NXDomain); keep only rcodes OCSF lists
+        F.when(status == "0", 0)
+         .when(code.between(9001, 9011) | code.between(9016, 9023), code - 9000)
+         .when(status.isNotNull(), 99).alias("rcode_id"),
+        F.struct(F.col("query_name").alias("hostname")).alias("query"),
+        F.transform(ips, lambda ip: F.struct(ip.alias("rdata"))).alias("answers"),
+        _device(F.col("computer")).alias("device"),
+        F.struct(_process(F.col("image"), F.col("process_guid"), F.col("proc_command_line"),
+                          F.col("process_id").try_cast("int")).alias("process"),
+                 _user(user).alias("user")).alias("actor"),
+        F.struct(F.lit(OCSF_VERSION).alias("version"),
+                 F.struct(F.lit("Sysmon").alias("name"), F.lit("Microsoft").alias("vendor_name")).alias("product"),
+                 F.lit("Microsoft-Windows-Sysmon/Operational").alias("log_name"),
+                 F.col("event_record_id").alias("uid"),
+                 F.col("utc_time_str").alias("original_time"),
+                 _ms(F.col("logged_time")).alias("logged_time")).alias("metadata"),
+        F.concat(_observables(("query.hostname", 1, F.col("query_name")),
+                              ("device.hostname", 1, F.col("computer")),
+                              ("actor.user.name", 4, _last_part(user)),
+                              ("actor.process.name", 9, _last_part(F.col("image")))),
+                 F.transform(ips, lambda ip: F.struct(F.lit("answers.rdata").alias("name"),
+                                                      F.lit(2).alias("type_id"), ip.alias("value")))
+                 ).alias("observables"),
+        F.col("_raw").alias("raw_data"))                               # the original line, nothing lost
+    df.createOrReplaceTempView("ocsf_dns_activity")
+    return df
+
+
+# ------------------------------------------------------------------ 3.2 alerts
+def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR):
+    """The rows of run_detections() as OCSF Detection Findings: one alert row per detection.
+    created_time: when the alerts are made (default: now, UTC). enrichments start empty (add_threat_intel).
+    finding_info.uid (the alert id) is the same on every run for the same event, so a re-run can be
+    de-duplicated instead of alerting twice."""
+    created = created_time or datetime.datetime.now(datetime.timezone.utc)
+    created_ms = int(created.timestamp() * 1000)
+    a = alerts.join(F.broadcast(rule_table(spark, folder)), "rule_id", "left")
+    confirmed = F.col("confirmed")
+    is_domain = F.col("evidence_type") == "domain"
+    alert_id = F.sha2(F.concat_ws("|", "rule_id", "computer", F.col("event_record_id").cast("string")), 256)
+    return a.select(
+        F.lit(2004).alias("class_uid"), F.lit("Detection Finding").alias("class_name"),
+        F.lit(2).alias("category_uid"), F.lit("Findings").alias("category_name"),
+        F.lit(1).alias("activity_id"), F.lit("Create").alias("activity_name"),
+        F.lit(200401).alias("type_uid"),
+        F.lit(created_ms).alias("time"), F.timestamp_millis(F.lit(created_ms)).alias("time_dt"),
+        _lookup(F.col("severity"), SEVERITY_ID).alias("severity_id"), F.initcap("severity").alias("severity"),
+        F.lit(1).alias("status_id"), F.lit("New").alias("status"),       # the triage queue starts here
+        # confirmed = the proof step passed. A rule without a proof step (NULL) has unknown confidence.
+        F.when(confirmed, 3).when(~confirmed, 2).otherwise(0).alias("confidence_id"),
+        F.when(confirmed, "High").when(~confirmed, "Medium").otherwise("Unknown").alias("confidence"),
+        F.lit(True).alias("is_alert"),
+        F.format_string("%s: %s on %s, user %s", "title", "evidence", "computer",
+                        F.coalesce("user", F.lit("unknown"))).alias("message"),
+        F.struct(
+            alert_id.alias("uid"), F.col("title").alias("title"), F.col("goal").alias("desc"),
+            F.struct(F.col("rule_id").alias("uid"), F.col("title").alias("name"),
+                     F.lit(1).alias("type_id"), F.lit("Rule").alias("type"),
+                     F.col("rule_version").cast("string").alias("version"),
+                     _lookup(F.col("status"), {k: v[0] for k, v in ANALYTIC_STATE.items()}).alias("state_id"),
+                     _lookup(F.col("status"), {k: v[1] for k, v in ANALYTIC_STATE.items()}).alias("state"),
+                     ).alias("analytic"),
+            F.transform("attack", lambda t: F.struct(                    # T1566.001 -> T1566 + T1566.001
+                F.struct(F.substring_index(t, ".", 1).alias("uid")).alias("technique"),
+                F.when(F.instr(t, ".") > 0, F.struct(t.alias("uid"))).alias("sub_technique"))).alias("attacks"),
+            _ms(F.col("event_time")).alias("first_seen_time"), _ms(F.col("event_time")).alias("last_seen_time"),
+            F.lit(created_ms).alias("created_time"),
+            F.array(F.lit("Sysmon via Cribl")).alias("data_sources")).alias("finding_info"),
+        F.array(F.struct(
+            _device(F.col("computer")).alias("device"),
+            _process(F.col("image"), F.col("process_guid"), F.col("command_line")).alias("process"),
+            _user(F.col("user")).alias("user"),
+            F.when(is_domain, F.struct(F.col("evidence").alias("hostname"))).alias("query"),
+            F.to_json(F.struct("evidence", "evidence_type", "confirmed", "event_record_id")).alias("data"),
+        )).alias("evidences"),
+        _observables(("device.hostname", 1, F.col("computer")),
+                     ("user.name", 4, _last_part(F.col("user"))),
+                     ("process.name", 9, _last_part(F.col("image"))),
+                     ("query.hostname", 1, F.when(is_domain, F.col("evidence")))).alias("observables"),
+        F.array().cast(ENRICHMENTS).alias("enrichments"),
+        F.struct(F.concat_ws("\n", "response").alias("desc")).alias("remediation"),   # the rule's response steps
+        F.struct(F.lit(OCSF_VERSION).alias("version"),
+                 F.struct(F.lit("cyber-quest detections").alias("name")).alias("product")).alias("metadata"),
+        F.col("details").alias("unmapped"))                            # the rule's own triage columns (JSON)
+
+
+ALERT_FLAT_SQL = """
+CREATE OR REPLACE TEMP VIEW alert_flat AS
+SELECT finding_info.uid                               AS alert_id,
+       time_dt                                        AS created_time,
+       status, severity, confidence,
+       finding_info.analytic.uid                      AS rule_id,
+       finding_info.title                             AS title,
+       transform(finding_info.attacks, a -> coalesce(a.sub_technique.uid, a.technique.uid)) AS attack,
+       timestamp_millis(finding_info.first_seen_time) AS event_time,
+       evidences[0].device.hostname                   AS host,
+       evidences[0].user.name                         AS user,
+       evidences[0].process.name                      AS process,
+       evidences[0].process.cmd_line                  AS command_line,
+       get_json_object(evidences[0].data, '$.evidence') AS evidence,
+       -- get(): NULL when there is no threat-intel answer (enrichments is empty), instead of an error
+       get_json_object(get(enrichments, 0).data, '$.verdict') AS ti_verdict,
+       get(enrichments, 0).short_desc                 AS ti_summary,
+       get(enrichments, 0).src_url                    AS ti_link,
+       message,
+       transform(split(remediation.desc, '\n'), (step, i) -> concat(i + 1, '. ', step))
+                                                      AS next_steps      -- the rule's response steps, numbered
+FROM alert
+"""
+
+
+def register_alert_table(spark, findings):
+    """The fictitious alert table: view `alert` (OCSF, as stored and shared) and view `alert_flat`
+    (the same rows, one flat row per alert, for the analyst and the dashboard)."""
+    findings.createOrReplaceTempView("alert")
+    spark.sql(ALERT_FLAT_SQL)
+    return spark.table("alert_flat")
+
+
+# ------------------------------------------------------------------ 3.3 threat intel
+def domains_to_check(findings):
+    """The domains in the alerts: only evidence of type "domain" (never host names or user names)."""
+    rows = (findings.select(F.lower(F.col("evidences")[0]["query"]["hostname"]).alias("d"))
+                    .where("d IS NOT NULL").distinct().collect())
+    return sorted(r.d for r in rows)
+
+
+def urlhaus_host(host, auth_key, timeout=10):
+    """Ask URLhaus (abuse.ch) what it knows about one host. Returns its JSON answer as a dict.
+    POST form field `host`; the key goes in the Auth-Key header (free key from auth.abuse.ch)."""
+    request = urllib.request.Request(URLHAUS_HOST_API, data=urllib.parse.urlencode({"host": host}).encode(),
+                                     headers={"Auth-Key": auth_key}, method="POST")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _result(domain, verdict, summary, checked, src_url=None, answer=None):
+    return {"domain": domain, "provider": "URLhaus", "verdict": verdict, "summary": summary,
+            "src_url": src_url, "checked_ms": int(checked.timestamp() * 1000),
+            "data": json.dumps({"verdict": verdict, "answer": answer})}
+
+
+def _from_urlhaus(domain, answer, checked):
+    """Turn a URLhaus answer into a verdict and a one-line summary. Every field is read with .get():
+    a missing field gives a shorter summary, not a crash."""
+    status = answer.get("query_status")
+    link = answer.get("urlhaus_reference") or f"https://urlhaus.abuse.ch/host/{domain}/"
+    if status == "no_results":
+        return _result(domain, "not_listed", "URLhaus: no malware URLs recorded for this host", checked, link, answer)
+    if status != "ok":
+        return _result(domain, "error", f"URLhaus answered query_status={status!r}", checked, None, answer)
+    urls = answer.get("urls") or []
+    try:
+        count = int(answer.get("url_count"))
+    except (TypeError, ValueError):
+        count = len(urls)
+    online = sum(1 for u in urls if u.get("url_status") == "online")
+    tags = sorted({t for u in urls for t in (u.get("tags") or [])})
+    blocklists = sorted(f"{k}={v}" for k, v in (answer.get("blacklists") or {}).items()
+                        if v and v != "not listed")
+    parts = [f"URLhaus: {count} malware URL(s) on this host, {online} online now"]
+    if answer.get("firstseen"):
+        parts.append(f"first seen {answer['firstseen']}")
+    if tags:
+        parts.append("tags: " + ", ".join(tags[:10]))
+    if blocklists:
+        parts.append("blocklists: " + ", ".join(blocklists))
+    return _result(domain, "listed", "; ".join(parts), checked, link, answer)
+
+
+def lookup_domains(domains, auth_key=None, lookup=urlhaus_host, now=None):
+    """Ask URLhaus about each domain, once. Returns {domain: result}.
+    The key comes from the environment variable URLHAUS_AUTH_KEY, never from code or the notebook.
+    No key, or URLhaus fails: the result says so ("not_checked" / "error") and the alerts are kept.
+    A clean answer is NOT proof of safety: attackers host files on popular services."""
+    key = auth_key if auth_key is not None else os.environ.get(URLHAUS_KEY_ENV, "")
+    results = {}
+    for domain in sorted({d.strip().lower().rstrip(".") for d in domains if d and d.strip()}):
+        checked = now or datetime.datetime.now(datetime.timezone.utc)
+        if not key:
+            results[domain] = _result(domain, "not_checked", f"not checked: {URLHAUS_KEY_ENV} is not set", checked)
+            continue
+        try:
+            results[domain] = _from_urlhaus(domain, lookup(domain, key), checked)
+        except Exception as e:          # noqa: BLE001  network, HTTP or JSON error: report it, keep the alert
+            message = f"{type(e).__name__}: {e}".replace(key, "***")[:300]
+            results[domain] = _result(domain, "error", f"URLhaus lookup failed: {message}", checked)
+    return results
+
+
+def add_threat_intel(spark, findings, ti):
+    """Put each domain's threat-intel result on the alerts that carry that domain (OCSF enrichments)."""
+    rows = [(d, r["provider"], r["summary"], r["src_url"], r["checked_ms"], r["data"]) for d, r in ti.items()]
+    answers = (spark.createDataFrame(rows, "ti_domain string, provider string, short_desc string, "
+                                           "src_url string, created_time bigint, data string")
+                    .select("ti_domain", F.array(F.struct(
+                        F.lit("query.hostname").alias("name"), F.col("ti_domain").alias("value"),
+                        "provider", F.lit("threat_intel").alias("type"), "short_desc", "src_url",
+                        "created_time", "data")).cast(ENRICHMENTS).alias("ti")))
+    domain = F.lower(F.col("evidences")[0]["query"]["hostname"])
+    return (findings.join(F.broadcast(answers), domain == F.col("ti_domain"), "left")
+                    .withColumn("enrichments", F.coalesce("ti", "enrichments"))
+                    .drop("ti_domain", "ti"))

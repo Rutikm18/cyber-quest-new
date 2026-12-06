@@ -44,9 +44,9 @@ def ev1(rec, guid=GUID, image=WORD, orig="WINWORD.EXE", t="2023-01-27 11:30:11.0
                 user="LAB\\Administrator", description="Microsoft Word")
 
 
-def ev22(rec, domain, answers="::ffff:1.2.3.4;", guid=GUID, image=WORD, t="2023-01-27 11:30:14.000"):
+def ev22(rec, domain, answers="::ffff:1.2.3.4;", guid=GUID, image=WORD, t="2023-01-27 11:30:14.000", status="0"):
     return line(22, {"EventRecordID": str(rec), "UtcTime": t, "ProcessGuid": guid, "Image": image,
-                     "QueryName": domain, "QueryResults": answers, "QueryStatus": "0"})
+                     "QueryName": domain, "QueryResults": answers, "QueryStatus": status})
 
 
 def ev3(rec, ip, guid=GUID, t="2023-01-27 11:30:15.000", initiated="true"):

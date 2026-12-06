@@ -1,0 +1,199 @@
+"""Part 3 tests: OCSF mapping, alert packaging and threat intel. No network: URLhaus answers are faked.
+
+Run: python -m unittest discover -s tests
+"""
+import datetime
+import hashlib
+import json
+import os
+import unittest
+from unittest import mock
+
+from helpers import REAL_DATA, SparkTestCase, ev1, ev22, GUID
+import alerting as al
+import usecases as uc
+
+CREATED = datetime.datetime(2026, 12, 6, tzinfo=datetime.timezone.utc)
+CREATED_MS = 1796515200000
+MEDIAFIRE = "www.mediafire.com"
+OK_ANSWER = {"query_status": "ok", "urlhaus_reference": "https://urlhaus.abuse.ch/host/www.mediafire.com/",
+             "host": MEDIAFIRE, "firstseen": "2022-09-01 10:00:00 UTC", "url_count": "1",
+             "blacklists": {"spamhaus_dbl": "not listed", "surbl": "listed"},
+             "urls": [{"url_status": "offline", "threat": "malware_download", "tags": ["ArkeiStealer"]}]}
+
+
+class OcsfDnsActivityTests(SparkTestCase):
+    """Each test registers its own data, so these tests also cover small fake logs."""
+
+    def test_every_dns_lookup_in_the_sample_becomes_one_ocsf_event(self):
+        from sysmon_pipeline import load_bronze, parse_sysmon
+        uc.register_building_blocks(self.spark, parse_sysmon(load_bronze(self.spark, REAL_DATA)))
+        dns = al.register_ocsf_dns_activity(self.spark)
+        self.assertEqual(dns.count(), 16)
+        self.assertEqual({tuple(r) for r in dns.select("class_uid", "category_uid", "activity_id", "type_uid").collect()},
+                         {(4003, 4, 1, 400301)})
+        r = dns.where(f"query.hostname = '{MEDIAFIRE}'").first()
+        self.assertEqual(r.time, 1674819014523)                    # 2023-01-27 11:30:14.523 UTC, in milliseconds
+        self.assertEqual((r.actor.process.name, r.actor.process.pid, r.actor.process.uid),
+                         ("WINWORD.EXE", 4200, "{72106695-B5C3-63D3-3D04-00000000BD02}"))
+        self.assertEqual((r.actor.user.name, r.actor.user.domain), ("Administrator", "WIN-HOST-CTUS-A"))
+        self.assertEqual([a.rdata for a in r.answers], ["104.16.54.48", "104.16.53.48"])
+        self.assertEqual((r.rcode_id, r.status_id, r.metadata.uid, r.metadata.version), (0, 1, "342184", "1.10.0"))
+        self.assertIn(("query.hostname", 1, MEDIAFIRE), [tuple(o) for o in r.observables])
+        self.assertIn(("answers.rdata", 2, "104.16.54.48"), [tuple(o) for o in r.observables])
+        self.assertIsNotNone(r.raw_data)
+
+    def test_failed_lookup_status_maps_to_the_dns_rcode(self):
+        lines = [ev1(1), ev22(2, "a.example", status="0"), ev22(3, "b.example", status="9003"),
+                 ev22(4, "c.example", status="9501"), ev22(5, "d.example", guid="{NO-START}")]
+        uc.register_building_blocks(self.spark, self.silver(lines))
+        rows = {r.query.hostname: r for r in al.register_ocsf_dns_activity(self.spark).collect()}
+        self.assertEqual((rows["a.example"].rcode_id, rows["a.example"].status), (0, "Success"))
+        self.assertEqual((rows["b.example"].rcode_id, rows["b.example"].status), (3, "Failure"))   # NXDomain
+        self.assertEqual((rows["c.example"].rcode_id, rows["c.example"].status_code), (99, "9501"))
+        self.assertEqual((rows["a.example"].actor.user.name, rows["a.example"].actor.user.domain), ("Administrator", "LAB"))
+        self.assertIsNone(rows["d.example"].actor.user)            # no process start: no user, nothing made up
+        self.assertNotIn(4, [o.type_id for o in rows["d.example"].observables])
+
+    def test_mixed_case_domain_still_gets_its_threat_intel(self):
+        uc.register_building_blocks(self.spark, self.silver([ev1(1), ev22(2, "WWW.Evil.Example")]))
+        findings = al.package_alerts(self.spark, uc.run_detections(self.spark)[0], created_time=CREATED)
+        self.assertEqual(al.domains_to_check(findings), ["www.evil.example"])
+        ti = al.lookup_domains(al.domains_to_check(findings), auth_key="k", lookup=lambda d, k: OK_ANSWER)
+        enriched = al.add_threat_intel(self.spark, findings, ti).first()
+        self.assertEqual(enriched.evidences[0].query.hostname, "WWW.Evil.Example")   # the alert keeps what was logged
+        self.assertEqual([x.value for x in enriched.enrichments], ["www.evil.example"])
+
+
+class AlertPackagingTests(SparkTestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from sysmon_pipeline import load_bronze, parse_sysmon
+        uc.register_building_blocks(cls.spark, parse_sysmon(load_bronze(cls.spark, REAL_DATA)))
+        cls.alerts = uc.run_detections(cls.spark)[0]
+        cls.findings = al.package_alerts(cls.spark, cls.alerts, created_time=CREATED)
+
+    def test_the_sample_alert_is_an_ocsf_detection_finding(self):
+        r = self.findings.first()
+        self.assertEqual(self.findings.count(), 1)
+        self.assertEqual((r.class_uid, r.category_uid, r.activity_id, r.type_uid), (2004, 2, 1, 200401))
+        self.assertEqual((r.time, r.severity_id, r.severity, r.status_id, r.status), (CREATED_MS, 4, "High", 1, "New"))
+        self.assertEqual((r.confidence_id, r.confidence, r.is_alert), (3, "High", True))
+        a = r.finding_info.analytic
+        self.assertEqual((a.uid, a.type_id, a.version, a.state_id), ("det_001_office_dns_non_ms", 1, "3", 1))
+        self.assertEqual([(x.technique.uid, x.sub_technique.uid) for x in r.finding_info.attacks],
+                         [("T1566", "T1566.001"), ("T1204", "T1204.002")])
+        self.assertEqual(r.finding_info.first_seen_time, 1674819014523)
+        e = r.evidences[0]
+        self.assertEqual((e.query.hostname, e.device.hostname, e.user.name, e.process.name),
+                         (MEDIAFIRE, "win-host-ctus-attack-range-212", "Administrator", "WINWORD.EXE"))
+        self.assertEqual(json.loads(e.data)["confirmed"], True)
+        self.assertEqual(r.enrichments, [])
+        self.assertIn("hunt_process_activity", r.remediation.desc)
+        self.assertEqual(json.loads(r.unmapped)["dest_port"], 443)
+
+    def test_alert_id_is_the_same_on_every_run(self):
+        later = al.package_alerts(self.spark, self.alerts, created_time=CREATED + datetime.timedelta(days=1)).first()
+        expected = hashlib.sha256(b"det_001_office_dns_non_ms|win-host-ctus-attack-range-212|342184").hexdigest()
+        self.assertEqual(self.findings.first().finding_info.uid, expected)
+        self.assertEqual(later.finding_info.uid, expected)          # same event -> same alert id: re-runs de-duplicate
+
+    def test_only_domain_evidence_is_sent_to_threat_intel(self):
+        self.assertEqual(al.domains_to_check(self.findings), [MEDIAFIRE])
+        other = al.package_alerts(self.spark, uc.run_detections(
+            self.spark, select=["det_002_run_key_write", "det_003_network_from_user_writable_dir"])[0])
+        self.assertEqual(al.domains_to_check(other), [])            # registry keys and ip:port are never sent
+        self.assertEqual({(r.severity_id, r.confidence_id) for r in other.collect()}, {(2, 0)})   # no proof step
+        self.assertEqual(other.select("finding_info.uid").distinct().count(), other.count())
+
+    def test_flat_view_reads_the_same_rows(self):
+        flat = al.register_alert_table(self.spark, self.findings).first()
+        self.assertEqual((flat.rule_id, flat.host, flat.user, flat.evidence, flat.severity),
+                         ("det_001_office_dns_non_ms", "win-host-ctus-attack-range-212", "Administrator", MEDIAFIRE, "High"))
+        self.assertEqual(flat.attack, ["T1566.001", "T1204.002"])
+        self.assertIsNone(flat.ti_verdict)                          # no threat intel yet: NULL, not an error
+        self.assertEqual(len(flat.next_steps), 5)
+        self.assertTrue(flat.next_steps[0].startswith("1. scope:"))
+
+    def test_threat_intel_lands_on_the_matching_alert_only(self):
+        ti = al.lookup_domains([MEDIAFIRE, "other.example"], auth_key="k", lookup=lambda d, k: OK_ANSWER, now=CREATED)
+        enriched = al.add_threat_intel(self.spark, self.findings, ti)
+        self.assertEqual(enriched.columns, self.findings.columns)
+        r = enriched.first()
+        self.assertEqual([(x.value, x.provider, x.created_time) for x in r.enrichments], [(MEDIAFIRE, "URLhaus", CREATED_MS)])
+        self.assertEqual(al.register_alert_table(self.spark, enriched).first().ti_verdict, "listed")
+        untouched = al.add_threat_intel(self.spark, self.findings, {"other.example": ti["other.example"]})
+        self.assertEqual(untouched.first().enrichments, [])
+
+
+class ThreatIntelTests(unittest.TestCase):
+
+    def test_no_key_means_not_checked_and_no_call(self):
+        def must_not_call(*_):
+            raise AssertionError("URLhaus was called without a key")
+        with mock.patch.dict(os.environ, {al.URLHAUS_KEY_ENV: ""}):
+            r = al.lookup_domains([MEDIAFIRE], lookup=must_not_call)[MEDIAFIRE]
+        self.assertEqual(r["verdict"], "not_checked")
+        self.assertIn(al.URLHAUS_KEY_ENV, r["summary"])
+
+    def test_key_comes_from_the_environment(self):
+        seen = []
+        with mock.patch.dict(os.environ, {al.URLHAUS_KEY_ENV: "env-key"}):
+            al.lookup_domains([MEDIAFIRE], lookup=lambda d, k: seen.append(k) or OK_ANSWER)
+        self.assertEqual(seen, ["env-key"])
+
+    def test_urlhaus_answer_becomes_a_verdict_and_summary(self):
+        def verdict(answer):
+            return al.lookup_domains([MEDIAFIRE], auth_key="k", lookup=lambda d, k: answer)[MEDIAFIRE]
+        listed = verdict(OK_ANSWER)
+        self.assertEqual(listed["verdict"], "listed")
+        for text in ["1 malware URL(s)", "0 online", "2022-09-01", "ArkeiStealer", "surbl=listed"]:
+            self.assertIn(text, listed["summary"])
+        self.assertNotIn("spamhaus_dbl", listed["summary"])         # "not listed" is not reported as a listing
+        self.assertEqual(listed["src_url"], OK_ANSWER["urlhaus_reference"])
+        self.assertEqual(verdict({"query_status": "no_results"})["verdict"], "not_listed")
+        self.assertEqual(verdict({"query_status": "unknown_auth_key"})["verdict"], "error")
+        self.assertIn("0 malware URL(s)", verdict({"query_status": "ok"})["summary"])   # fields missing: no crash
+
+    def test_a_failed_lookup_is_reported_and_hides_the_key(self):
+        def fails(d, k):
+            raise OSError(f"connection refused while sending {k}")
+        r = al.lookup_domains([MEDIAFIRE], auth_key="secret123", lookup=fails)[MEDIAFIRE]
+        self.assertEqual(r["verdict"], "error")
+        self.assertIn("OSError", r["summary"])
+        self.assertNotIn("secret123", r["summary"] + r["data"])
+
+    def test_each_domain_is_asked_once_in_lower_case(self):
+        asked = []
+        al.lookup_domains(["WWW.MediaFire.com", "www.mediafire.com.", "", None], auth_key="k",
+                          lookup=lambda d, k: asked.append(d) or OK_ANSWER)
+        self.assertEqual(asked, [MEDIAFIRE])
+
+    def test_request_matches_the_urlhaus_api(self):
+        sent = {}
+
+        class Answer:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return json.dumps({"query_status": "no_results"}).encode()
+
+        def fake_urlopen(request, timeout):
+            sent.update(url=request.full_url, method=request.get_method(), key=request.get_header("Auth-key"),
+                        body=request.data, timeout=timeout)
+            return Answer()
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            answer = al.urlhaus_host(MEDIAFIRE, "k123")
+        self.assertEqual(answer, {"query_status": "no_results"})
+        self.assertEqual(sent, {"url": "https://urlhaus-api.abuse.ch/v1/host/", "method": "POST", "key": "k123",
+                                "body": b"host=www.mediafire.com", "timeout": 10})
+
+
+if __name__ == "__main__":
+    unittest.main()

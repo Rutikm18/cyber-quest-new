@@ -5,6 +5,7 @@ status = "production"            # experimental | production | deprecated (only 
 severity = "medium"              # low | medium | high
 severity_if_confirmed = "high"   # the Office app really connected to the domain
 attack = ["T1566.001", "T1204.002"]
+evidence_type = "domain"         # what `evidence` holds: domain | ip_port | registry | text
 expected_on_sample = 1           # alerts on data/sysmon_spearphish_cribl.json (checked by the tests)
 
 [params]

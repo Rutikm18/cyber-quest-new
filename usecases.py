@@ -19,6 +19,7 @@ Choose from code:
     run_detections(spark)                    every 'production' rule -> one alert table
     run_detections(spark, select=[ids])      only these rules (an experimental rule runs when named)
     run_hunt(spark, "hunt_...", {inputs})    one analytics query
+    rule_table(spark)                        one row per rule: what its evidence is, its next steps (Part 3)
 """
 import datetime
 import json
@@ -51,6 +52,10 @@ DEFAULT_STATUSES = ("production",)                  # what runs when nothing is 
 PREFIX = {"detection": "det_", "hunt": "hunt_"}      # the id says which kind it is
 # Optional in a rule file: severity_if_confirmed = "high" raises the severity of an alert whose
 # confirmed = true (the same idea as Elastic's severity override from an event field).
+# Optional in a rule file: evidence_type = what the `evidence` column holds. Part 3 sends only
+# "domain" evidence to threat intel, and files it as the OCSF DNS query of the alert.
+EVIDENCE_TYPES = {"domain", "ip_port", "registry", "text"}
+DEFAULT_EVIDENCE_TYPE = "text"
 REQUIRED = {
     "detection": {"id", "title", "version", "status", "severity", "attack", "expected_on_sample",
                   "ads", "query"},
@@ -87,6 +92,8 @@ def _check_detection(name, uc):
         raise UseCaseError(f"{name}: status must be one of {sorted(STATUSES)}")
     if uc.get("severity_if_confirmed", uc["severity"]) not in SEVERITIES:
         raise UseCaseError(f"{name}: severity_if_confirmed must be one of {sorted(SEVERITIES)}")
+    if uc.get("evidence_type", DEFAULT_EVIDENCE_TYPE) not in EVIDENCE_TYPES:
+        raise UseCaseError(f"{name}: evidence_type must be one of {sorted(EVIDENCE_TYPES)}")
     attack = uc["attack"]
     if not isinstance(attack, list) or not attack or not all(
             isinstance(a, str) and ATTACK_ID.fullmatch(a) for a in attack):
@@ -353,6 +360,15 @@ def run_detections(spark, select=None, statuses=None, folder=DETECTIONS_DIR, str
     if not alerts:
         return None, errors
     return reduce(lambda a, b: a.unionByName(b), alerts), errors
+
+
+def rule_table(spark, folder=DETECTIONS_DIR):
+    """One row per rule file, for packaging alerts (Part 3): rule_id, evidence_type,
+    goal (what the rule looks for) and response (the analyst's next steps), read from the file."""
+    rows = [(r["id"], r.get("evidence_type", DEFAULT_EVIDENCE_TYPE), r["ads"]["goal"],
+             r["ads"]["response"] if isinstance(r["ads"]["response"], list) else [r["ads"]["response"]])
+            for r in load_folder(folder, "detection")]
+    return spark.createDataFrame(rows, "rule_id string, evidence_type string, goal string, response array<string>")
 
 
 # ------------------------------------------------------------------ analytics (hunts)
