@@ -19,7 +19,8 @@ Choose from code:
     run_detections(spark)                    every 'production' rule -> one alert table
     run_detections(spark, select=[ids])      only these rules (an experimental rule runs when named)
     run_hunt(spark, "hunt_...", {inputs})    one analytics query
-    rule_table(spark)                        one row per rule: what its evidence is, its next steps (Part 3)
+    rule_table(spark)                        one row per rule: what its evidence is, its next steps,
+                                             its confidence base (Part 3)
 """
 import datetime
 import json
@@ -56,6 +57,10 @@ PREFIX = {"detection": "det_", "hunt": "hunt_"}      # the id says which kind it
 # "domain" evidence to threat intel, and files it as the OCSF DNS query of the alert.
 EVIDENCE_TYPES = {"domain", "ip_port", "registry", "text"}
 DEFAULT_EVIDENCE_TYPE = "text"
+# Optional in a rule file: [confidence], how sure an alert of this rule is (Part 3), as points + reasons:
+#   base = points for "the rule matched";  [[confidence.points]] when = SQL test on the rule's own
+#   columns, points = what it adds, reason = the line the analyst reads. Score = base + points, max 100.
+CONFIDENCE_POINTS = "array<struct<points:int, reason:string, source:string>>"
 REQUIRED = {
     "detection": {"id", "title", "version", "status", "severity", "attack", "expected_on_sample",
                   "ads", "query"},
@@ -103,6 +108,25 @@ def _check_detection(name, uc):
     empty = [k for k in ADS_FIELDS if not _is_text(uc["ads"].get(k))]
     if empty:
         raise UseCaseError(f"{name}: [ads] needs text for {empty}")
+    if "confidence" in uc:
+        _check_confidence(name, uc["confidence"])
+
+
+def _is_int(v, low, high):
+    return isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
+
+
+def _check_confidence(name, conf):
+    """[confidence]: base 0-100; each [[confidence.points]] has a SQL test, 1-100 points and a reason."""
+    if not isinstance(conf, dict) or not _is_int(conf.get("base"), 0, 100):
+        raise UseCaseError(f"{name}: [confidence] needs base = a whole number 0-100")
+    points = conf.get("points", [])
+    if not isinstance(points, list):
+        raise UseCaseError(f"{name}: confidence.points must be a list of [[confidence.points]] tables")
+    for i, p in enumerate(points):
+        if not (isinstance(p, dict) and _is_text(p.get("when")) and _is_text(p.get("reason"))
+                and _is_int(p.get("points"), 1, 100)):
+            raise UseCaseError(f"{name}: confidence.points[{i}] needs when (SQL), points (1-100) and reason")
 
 
 def load_folder(folder, kind):
@@ -222,6 +246,10 @@ def get_sql(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
 
 
 # ------------------------------------------------------------------ shared building blocks
+# "the domain is on this list": the domain itself or a true sub-domain. Written once, used for each list.
+_IN_LIST = ("coalesce(exists({list}.domains, w -> e.query_name_lc = w "
+            "OR endswith(e.query_name_lc, concat('.', w))), false)")
+
 # Each piece of logic that several files need is written ONCE here, as a view (the same idea as
 # Splunk's macros, e.g. its Office-process macro). Order matters: a view can use the ones above it.
 # name: (what it is, SQL)
@@ -257,16 +285,18 @@ FROM sysmon_silver e
 LEFT JOIN proc_start p                    -- LEFT: keep the event when its process start is missing
        ON p.computer = e.computer AND p.process_guid = e.process_guid    -- PIDs are reused; GUIDs are not
 """),
-    "dns_lookup": ("DNS lookup (Event 22) + process context + is the domain on the allowlist?", """
+    "dns_lookup": ("DNS lookup (Event 22) + process context + is the domain on the allowlist? "
+                   "On the file-sharing list?", """
 SELECT e.*,
        -- the domain itself or a TRUE sub-domain ('notoffice.com' is not 'office.com');
        -- coalesce: a missing domain gives false, so it is reported, not silently dropped
-       coalesce(exists(a.domains, w -> e.query_name_lc = w OR endswith(e.query_name_lc, concat('.', w))),
-                false) AS is_allowed_domain
+       {in_allowed} AS is_allowed_domain,
+       {in_file_sharing} AS is_file_sharing_domain
 FROM event_context e
-CROSS JOIN (SELECT collect_list(value) AS domains FROM lkp_allowed_domains) a   -- the list, as one row
+CROSS JOIN (SELECT collect_list(value) AS domains FROM lkp_allowed_domains) a        -- each list,
+CROSS JOIN (SELECT collect_list(value) AS domains FROM lkp_file_sharing_domains) f   -- as one row
 WHERE e.event_code = 22
-"""),
+""".format(in_allowed=_IN_LIST.format(list="a"), in_file_sharing=_IN_LIST.format(list="f"))),
 }
 
 
@@ -308,6 +338,15 @@ def _run_rule(spark, rule, params=None):
     return df.select(*info, *ALERT_COLUMNS, *extras), extras
 
 
+def _confidence_points(rule):
+    """The [[confidence.points]] whose SQL test is true for this alert. NULL counts as false."""
+    earned = [F.when(F.coalesce(F.expr(p["when"]), F.lit(False)),
+                     F.struct(F.lit(p["points"]).alias("points"), F.lit(p["reason"]).alias("reason"),
+                              F.lit("rule").alias("source")))
+              for p in rule.get("confidence", {}).get("points", [])]
+    return F.filter(F.array(*earned), lambda p: p.isNotNull()).cast(CONFIDENCE_POINTS)
+
+
 def run_detection(spark, rule_id, params=None, folder=DETECTIONS_DIR):
     """Run ONE rule by id, with all its columns. Runs whatever its status (you named it),
     except 'deprecated'. params: change an input of the rule, e.g. {"window_seconds": 30}."""
@@ -325,7 +364,9 @@ def run_detections(spark, select=None, statuses=None, folder=DETECTIONS_DIR, str
       statuses=(...)            every rule with one of these statuses; default ("production",)
     A deprecated rule never runs.
     Columns: rule info + the core alert columns + `details` (the rule's own extra columns as JSON
-    text, so rules with different extra columns still fit one table).
+    text, so rules with different extra columns still fit one table) + `confidence_points` (the
+    [confidence] points this alert earned, with their reasons: tested here, where the rule's own
+    columns still exist).
     A rule that fails is listed in `errors` and the others still run (strict=True: stop instead)."""
     if select is not None and statuses is not None:
         raise UseCaseError("choose rules with select= or statuses=, not both")
@@ -351,7 +392,8 @@ def run_detections(spark, select=None, statuses=None, folder=DETECTIONS_DIR, str
         try:
             df, extras = _run_rule(spark, rule)
             details = F.to_json(F.struct(*extras)) if extras else F.lit(None).cast("string")
-            alerts.append(df.select(*RULE_INFO, *ALERT_COLUMNS, details.alias("details")))
+            alerts.append(df.select(*RULE_INFO, *ALERT_COLUMNS, details.alias("details"),
+                                    _confidence_points(rule).alias("confidence_points")))
         except Exception as e:          # noqa: BLE001  (report and continue)
             if strict:
                 raise
@@ -364,11 +406,14 @@ def run_detections(spark, select=None, statuses=None, folder=DETECTIONS_DIR, str
 
 def rule_table(spark, folder=DETECTIONS_DIR):
     """One row per rule file, for packaging alerts (Part 3): rule_id, evidence_type,
-    goal (what the rule looks for) and response (the analyst's next steps), read from the file."""
+    goal (what the rule looks for), response (the analyst's next steps) and confidence_base
+    (NULL when the rule has no [confidence]: its alerts get confidence Unknown), read from the file."""
     rows = [(r["id"], r.get("evidence_type", DEFAULT_EVIDENCE_TYPE), r["ads"]["goal"],
-             r["ads"]["response"] if isinstance(r["ads"]["response"], list) else [r["ads"]["response"]])
+             r["ads"]["response"] if isinstance(r["ads"]["response"], list) else [r["ads"]["response"]],
+             r.get("confidence", {}).get("base"))
             for r in load_folder(folder, "detection")]
-    return spark.createDataFrame(rows, "rule_id string, evidence_type string, goal string, response array<string>")
+    return spark.createDataFrame(rows, "rule_id string, evidence_type string, goal string, "
+                                       "response array<string>, confidence_base int")
 
 
 # ------------------------------------------------------------------ analytics (hunts)

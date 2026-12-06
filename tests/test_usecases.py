@@ -103,6 +103,18 @@ class UseCaseFileTests(unittest.TestCase):
             with self.assertRaisesRegex(uc.UseCaseError, "evidence_type"):
                 uc.load_folder(d, "detection")
 
+    def test_bad_confidence_table_is_refused(self):
+        bad = {"base over 100": ("base = 30 ", "base = 130 "),
+               "base not a number": ("base = 30 ", "base = true "),
+               "zero points": ("points = 25", "points = 0"),
+               "no reason": ('reason = "proof:', 'note = "proof:'),
+               "empty test": ('when = "confirmed"', 'when = " "')}
+        for name, change in bad.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as d:
+                copy_rules(d, {DET_001 + ".toml": change})
+                with self.assertRaisesRegex(uc.UseCaseError, "confidence"):
+                    uc.load_folder(d, "detection")
+
     def test_parameter_used_but_not_declared_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             self.write(d, "hunt_x.toml", GOOD_HUNT.format(id="hunt_x", extra="", sql="SELECT :domain"))
@@ -221,7 +233,21 @@ class UseCaseRunTests(SparkTestCase):
         rows = {r.rule_id: r.details for r in alerts.select("rule_id", "details").collect()}
         self.assertEqual(json.loads(rows[DET_001])["dest_port"], 443)
         self.assertIsNone(rows[DET_002])                           # a rule with no extra columns
-        self.assertEqual(alerts.columns, uc.RULE_INFO + uc.ALERT_COLUMNS + ["details"])
+        self.assertEqual(alerts.columns, uc.RULE_INFO + uc.ALERT_COLUMNS + ["details", "confidence_points"])
+
+    def test_det_001_earns_its_confidence_points_on_the_sample(self):
+        r = uc.run_detections(self.spark)[0].first()
+        self.assertEqual([(p.points, p.source) for p in r.confidence_points], [(25, "rule"), (10, "rule"), (10, "rule")])
+        self.assertEqual([p.reason.split(":")[0] for p in r.confidence_points], ["proof", "timing", "domain"])
+        other = uc.run_detections(self.spark, select=[DET_002])[0].first()
+        self.assertEqual(other.confidence_points, [])                  # no [confidence] in the file: no points
+
+    def test_a_confidence_test_that_fails_is_reported_as_a_rule_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            copy_rules(d, {DET_001 + ".toml": ('when = "confirmed"', 'when = "no_such_column"')})
+            alerts, errors = uc.run_detections(self.spark, statuses=["production", "experimental"], folder=d)
+        self.assertEqual([e["rule_id"] for e in errors], [DET_001])
+        self.assertEqual(self.ids(alerts), [DET_002, DET_003])         # the other rules still run
 
     def test_one_broken_detection_does_not_stop_the_others(self):
         with tempfile.TemporaryDirectory() as d:
@@ -370,6 +396,22 @@ class RuleEdgeCaseTests(SparkTestCase):
     def test_missing_process_start_still_alerts_with_blank_context(self):
         r = self.alerts([ev22(1, "evil.example")])[0]
         self.assertEqual((r.evidence, r.user, r.seconds_after_open), ("evil.example", None, None))
+
+    def test_confidence_points_follow_the_evidence(self):
+        def points(lines):
+            uc.register_building_blocks(self.spark, self.silver(lines), LKP_DIR)
+            return [p.points for p in uc.run_detections(self.spark, select=[DET_001])[0].first().confidence_points]
+        start = ev1(1, t="2023-01-27 11:30:11.000")
+        cases = {
+            "proof + fast":                 ([start, LOOKUP, ev3(3, "1.2.3.4")], [25, 10]),
+            "fast + file-sharing sub-domain": ([start, ev22(2, "dl.MediaFire.com")], [10, 10]),
+            "look-alike is not file-sharing": ([start, ev22(2, "notmediafire.com")], [10]),
+            "slow: 19 s after start":       ([start, ev22(2, "evil.example", t="2023-01-27 11:30:30.000")], []),
+            "no process start: NULL timing counts as false": ([ev22(2, "evil.example")], []),
+        }
+        for name, (lines, expected) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(points(lines), expected)
 
     def test_process_start_on_another_host_is_not_used(self):
         # a GUID is unique on one host only: another host's process start must not give this lookup its context

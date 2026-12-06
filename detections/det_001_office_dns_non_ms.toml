@@ -1,6 +1,6 @@
 id = "det_001_office_dns_non_ms"
 title = "Office app resolved a non-Microsoft domain"
-version = 3
+version = 4
 status = "production"            # experimental | production | deprecated (only production runs by default)
 severity = "medium"              # low | medium | high
 severity_if_confirmed = "high"   # the Office app really connected to the domain
@@ -10,6 +10,28 @@ expected_on_sample = 1           # alerts on data/sysmon_spearphish_cribl.json (
 
 [params]
 window_seconds = 60              # how long after the lookup a connection still counts as proof
+
+# Confidence score (Part 3): how sure we are, 0-100 = base + the points earned, max 100.
+# when = a SQL test on this rule's own columns. Threat-intel points are added in alerting.py.
+# Bands: under 40 Low, 40-69 Medium, 70+ High. The rule alone (30) is Low: Splunk ships the
+# basic Office + non-Office-domain rule as Hunting, because it is noisy alone.
+[confidence]
+base = 30                        # an Office app looked up a non-Microsoft domain
+
+[[confidence.points]]
+when = "confirmed"
+points = 25
+reason = "proof: the Office app connected to an IP this lookup returned, within window_seconds"
+
+[[confidence.points]]
+when = "seconds_after_open <= 10"
+points = 10
+reason = "timing: the lookup came within 10 s of the Office app starting, as the document opened"
+
+[[confidence.points]]
+when = "file_sharing_domain"
+points = 10
+reason = "domain: a public file-sharing service (lookups/file_sharing_domains.txt), often used to host payloads"
 
 # Alerting and Detection Strategy (Palantir ADS), short form. Full write-up: template_notebook.ipynb, Part 2.
 [ads]
@@ -29,7 +51,7 @@ false_positives = [
     "Microsoft domains missing from the allowlist: add one only after checking Microsoft owns it",
 ]
 validation = "Unit tests (tests/test_usecases.py) run this file on small example logs that must alert and logs that must not: a renamed Word, a look-alike domain, a missing domain, an inbound connection, another IP, the window edges, a connection before the lookup, IPv6, the same GUID on another host. On the sample: expected_on_sample alerts."
-priority = "Medium; High when confirmed = true (severity_if_confirmed). Splunk ships the basic rule (Office + non-Office domain) as Hunting because it is noisy alone: the connection proof, the process context and the timing make it alert-worthy."
+priority = "Medium; High when confirmed = true (severity_if_confirmed). The confidence score ([confidence]) says how sure, separately. Splunk ships the basic rule (Office + non-Office domain) as Hunting because it is noisy alone: the connection proof, the process context and the timing make it alert-worthy."
 response = [
     "scope: user, computer, document (command_line), event_time",
     "if confirmed: block the domain, consider isolating the host",
@@ -57,7 +79,8 @@ SELECT s.event_time, s.computer,
        MIN(n.event_time)                 AS first_connection,
        min_by(n.dest_ip,   n.event_time) AS dest_ip,      -- of the EARLIEST connection: same result every run
        min_by(n.dest_port, n.event_time) AS dest_port,
-       s.proc_sha256                     AS office_app_sha256
+       s.proc_sha256                     AS office_app_sha256,
+       s.is_file_sharing_domain          AS file_sharing_domain
 FROM dns_lookup s                        -- DNS lookups (Event 22) + process context + flags
 LEFT JOIN net_out n                      -- proof: outbound, same process, to an IP this lookup returned,
        ON  n.computer = s.computer AND n.process_guid = s.process_guid     -- within the window after it

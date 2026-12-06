@@ -80,9 +80,10 @@ class AlertPackagingTests(SparkTestCase):
         self.assertEqual(self.findings.count(), 1)
         self.assertEqual((r.class_uid, r.category_uid, r.activity_id, r.type_uid), (2004, 2, 1, 200401))
         self.assertEqual((r.time, r.severity_id, r.severity, r.status_id, r.status), (CREATED_MS, 4, "High", 1, "New"))
-        self.assertEqual((r.confidence_id, r.confidence, r.is_alert), (3, "High", True))
+        # 30 base + 25 proof + 10 timing + 10 file-sharing domain = 75 -> High
+        self.assertEqual((r.confidence_score, r.confidence_id, r.confidence, r.is_alert), (75, 3, "High", True))
         a = r.finding_info.analytic
-        self.assertEqual((a.uid, a.type_id, a.version, a.state_id), ("det_001_office_dns_non_ms", 1, "3", 1))
+        self.assertEqual((a.uid, a.type_id, a.version, a.state_id), ("det_001_office_dns_non_ms", 1, "4", 1))
         self.assertEqual([(x.technique.uid, x.sub_technique.uid) for x in r.finding_info.attacks],
                          [("T1566", "T1566.001"), ("T1204", "T1204.002")])
         self.assertEqual(r.finding_info.first_seen_time, 1674819014523)
@@ -92,7 +93,8 @@ class AlertPackagingTests(SparkTestCase):
         self.assertEqual(json.loads(e.data)["confirmed"], True)
         self.assertEqual(r.enrichments, [])
         self.assertIn("hunt_process_activity", r.remediation.desc)
-        self.assertEqual(json.loads(r.unmapped)["dest_port"], 443)
+        self.assertEqual(json.loads(r.unmapped.rule_columns)["dest_port"], 443)
+        self.assertEqual((r.unmapped.confidence.base, len(r.unmapped.confidence.points)), (30, 3))
 
     def test_alert_id_is_the_same_on_every_run(self):
         later = al.package_alerts(self.spark, self.alerts, created_time=CREATED + datetime.timedelta(days=1)).first()
@@ -105,7 +107,8 @@ class AlertPackagingTests(SparkTestCase):
         other = al.package_alerts(self.spark, uc.run_detections(
             self.spark, select=["det_002_run_key_write", "det_003_network_from_user_writable_dir"])[0])
         self.assertEqual(al.domains_to_check(other), [])            # registry keys and ip:port are never sent
-        self.assertEqual({(r.severity_id, r.confidence_id) for r in other.collect()}, {(2, 0)})   # no proof step
+        self.assertEqual({(r.severity_id, r.confidence_id, r.confidence_score) for r in other.collect()},
+                         {(2, 0, None)})                            # no [confidence] in the file: Unknown
         self.assertEqual(other.select("finding_info.uid").distinct().count(), other.count())
 
     def test_flat_view_reads_the_same_rows(self):
@@ -116,6 +119,9 @@ class AlertPackagingTests(SparkTestCase):
         self.assertIsNone(flat.ti_verdict)                          # no threat intel yet: NULL, not an error
         self.assertEqual(len(flat.next_steps), 5)
         self.assertTrue(flat.next_steps[0].startswith("1. scope:"))
+        self.assertEqual((flat.confidence, flat.confidence_score), ("High", 75))
+        self.assertEqual(flat.confidence_reasons[0], "30 base: the rule matched")
+        self.assertTrue(flat.confidence_reasons[1].startswith("+25 proof:"))
 
     def test_threat_intel_lands_on_the_matching_alert_only(self):
         ti = al.lookup_domains([MEDIAFIRE, "other.example"], auth_key="k", lookup=lambda d, k: OK_ANSWER, now=CREATED)
@@ -126,9 +132,51 @@ class AlertPackagingTests(SparkTestCase):
         self.assertEqual(al.register_alert_table(self.spark, enriched).first().ti_verdict, "listed")
         untouched = al.add_threat_intel(self.spark, self.findings, {"other.example": ti["other.example"]})
         self.assertEqual(untouched.first().enrichments, [])
+        self.assertEqual(untouched.first().confidence_score, 75)       # no answer for this alert: score unchanged
+
+    def test_threat_intel_points_join_the_score_once(self):
+        listed = al.lookup_domains([MEDIAFIRE], auth_key="k", lookup=lambda d, k: OK_ANSWER, now=CREATED)
+        clean = al.lookup_domains([MEDIAFIRE], auth_key="k", lookup=lambda d, k: {"query_status": "no_results"})
+        once = al.add_threat_intel(self.spark, self.findings, listed)
+        twice = al.add_threat_intel(self.spark, once, listed)            # asked again: replaced, not added twice
+        # MediaFire is a shared service: listed 25 x 0.8 x 0.5 = 10, blocklist (surbl) 10 x 0.8 x 0.5 = 4
+        self.assertEqual([r.confidence_score for r in (once.first(), twice.first())], [89, 89])
+        self.assertEqual([(p.points, p.source) for p in twice.first().unmapped.confidence.points][-2:],
+                         [(10, "threat_intel"), (4, "threat_intel")])
+        r = al.add_threat_intel(self.spark, once, clean).first()       # newer answer: not listed
+        self.assertEqual((r.confidence_score, r.unmapped.confidence.points[-1].points), (75, 0))
+        self.assertEqual(r.severity, "High")                            # threat intel never changes severity
+        not_shared = al.add_threat_intel(self.spark, self.findings, listed, shared_services=[]).first()
+        self.assertEqual(not_shared.confidence_score, 100)              # 75 + 20 + 8 = 103, capped at 100
+
+
+class ConfidenceScoreTests(SparkTestCase):
+
+    def test_bands_and_cap(self):
+        rows = [(None, []), (0, []), (39, []), (40, []), (60, [9]), (69, [1]), (90, [25])]
+        df = self.spark.createDataFrame(
+            [(b, [(p, "r", "rule") for p in pts]) for b, pts in rows], f"base int, points {uc.CONFIDENCE_POINTS}")
+        got = [tuple(r) for r in df.select(*[c.alias(n) for n, c in al._confidence_columns(
+            df.base, df.points).items()]).collect()]
+        self.assertEqual(got, [(0, "Unknown", None), (1, "Low", 0), (1, "Low", 39), (2, "Medium", 40),
+                               (2, "Medium", 69), (3, "High", 70), (3, "High", 100)])
 
 
 class ThreatIntelTests(unittest.TestCase):
+
+    def test_ti_points_weigh_source_reliability_and_shared_services(self):
+        listed = al.lookup_domains(["x.example"], auth_key="k", lookup=lambda d, k: OK_ANSWER)["x.example"]
+        self.assertEqual(listed["blocklists"], ["surbl=listed"])
+        self.assertEqual([p for p, _ in al.ti_points(listed)], [20, 8])                   # x 0.8 (URLhaus = B)
+        self.assertEqual([p for p, _ in al.ti_points(listed, shared_service=True)], [10, 4])
+        self.assertIn("source reliability B", al.ti_points(listed)[0][1])
+        no_blocklist = dict(listed, blocklists=[])
+        self.assertEqual([p for p, _ in al.ti_points(no_blocklist)], [20])
+        for verdict in ("not_listed", "not_checked", "error"):
+            with self.subTest(verdict=verdict):
+                (points, reason), = al.ti_points(dict(listed, verdict=verdict))
+                self.assertEqual(points, 0)                              # never minus, never plus
+                self.assertIn("not proof of safety", reason)
 
     def test_no_key_means_not_checked_and_no_call(self):
         def must_not_call(*_):

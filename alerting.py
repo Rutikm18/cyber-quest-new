@@ -3,16 +3,30 @@
     register_ocsf_dns_activity(spark)       view ocsf_dns_activity: every DNS lookup (Sysmon Event 22)
                                             as an OCSF DNS Activity event (class 4003)
     package_alerts(spark, alerts)           the rows of run_detections() as OCSF Detection Findings
-                                            (class 2004): one alert row per detection
+                                            (class 2004): one alert row per detection, with a
+                                            confidence score (points + reasons, see below)
     domains_to_check(findings)              the domains in the alerts (only "domain" evidence)
     lookup_domains(domains)                 what URLhaus knows about each domain (key: URLHAUS_AUTH_KEY)
-    add_threat_intel(spark, findings, ti)   put those answers on the alerts (OCSF enrichments)
+    add_threat_intel(spark, findings, ti)   put those answers on the alerts (OCSF enrichments) and
+                                            add their points to the confidence score
     register_alert_table(spark, findings)   views: alert (OCSF) and alert_flat (one flat row per alert)
 
 Why OCSF: an open, vendor-neutral schema (Linux Foundation; used by AWS Security Lake and Splunk).
 One framework for the events (DNS Activity) and the alerts (Detection Finding). Class ids, field names
 and enum values are checked against the schema files of OCSF 1.10.0.
 Why Python here, when the rules are SQL files: this mapping is code, written once for every rule.
+
+Confidence score (0-100): how sure we are that the alert is real. Severity (from the rule) says how
+bad; confidence says how sure. Score = the rule's base + the points the alert earned, max 100. Each
+point comes with a reason, so the analyst sees why. The same idea as Splunk's risk-based alerting:
+a base score plus additions. Two kinds of points:
+    rule points     [confidence] in the rule file, tested on the rule's own columns (usecases.py)
+    threat intel    a listing on a threat-intel source, x how reliable that source is (Admiralty
+                    code, A-F), x 0.5 when the domain is a big shared service: a listing there means
+                    someone once hosted malware on the service, not that THIS download is malware.
+                    Not listed / not checked = 0 points, never minus: a clean answer is not proof.
+Bands -> OCSF confidence_id: under 40 Low (1), 40-69 Medium (2), 70+ High (3); no [confidence] in the
+rule -> Unknown (0). The score never changes severity.
 """
 import datetime
 import json
@@ -22,13 +36,21 @@ import urllib.request
 
 import pyspark.sql.functions as F
 
-from usecases import DETECTIONS_DIR, rule_table
+from usecases import CONFIDENCE_POINTS, DETECTIONS_DIR, rule_table
 
 OCSF_VERSION = "1.10.0"
 SEVERITY_ID = {"low": 2, "medium": 3, "high": 4}             # OCSF: 1 Informational ... 5 Critical
 ANALYTIC_STATE = {"production": (1, "Active"), "experimental": (3, "Experimental")}   # OCSF analytic.state_id
 URLHAUS_HOST_API = "https://urlhaus-api.abuse.ch/v1/host/"
 URLHAUS_KEY_ENV = "URLHAUS_AUTH_KEY"
+# Confidence score: bands (lowest score of each), and the threat-intel points.
+CONFIDENCE_BANDS = [(70, 3, "High"), (40, 2, "Medium"), (0, 1, "Low")]   # OCSF confidence_id 3/2/1
+TI_POINTS = {"listed": 25, "blocklisted": 10}       # before the two factors below
+# Admiralty code (NATO): source reliability A (completely reliable) ... F (cannot be judged).
+# URLhaus = B, usually reliable: entries are submitted by researchers and reviewed by abuse.ch.
+# The letter is the standard; the number for it is our own choice (the code has no numbers).
+TI_SOURCE_RELIABILITY = {"URLhaus": ("B", 0.8)}
+SHARED_SERVICE_FACTOR = 0.5                         # TI hit on a file-sharing service counts half
 ENRICHMENTS = ("array<struct<name:string, value:string, provider:string, type:string, "
                "short_desc:string, src_url:string, created_time:bigint, data:string>>")
 
@@ -131,7 +153,6 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR):
     created = created_time or datetime.datetime.now(datetime.timezone.utc)
     created_ms = int(created.timestamp() * 1000)
     a = alerts.join(F.broadcast(rule_table(spark, folder)), "rule_id", "left")
-    confirmed = F.col("confirmed")
     is_domain = F.col("evidence_type") == "domain"
     alert_id = F.sha2(F.concat_ws("|", "rule_id", "computer", F.col("event_record_id").cast("string")), 256)
     return a.select(
@@ -142,9 +163,8 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR):
         F.lit(created_ms).alias("time"), F.timestamp_millis(F.lit(created_ms)).alias("time_dt"),
         _lookup(F.col("severity"), SEVERITY_ID).alias("severity_id"), F.initcap("severity").alias("severity"),
         F.lit(1).alias("status_id"), F.lit("New").alias("status"),       # the triage queue starts here
-        # confirmed = the proof step passed. A rule without a proof step (NULL) has unknown confidence.
-        F.when(confirmed, 3).when(~confirmed, 2).otherwise(0).alias("confidence_id"),
-        F.when(confirmed, "High").when(~confirmed, "Medium").otherwise("Unknown").alias("confidence"),
+        *[c.alias(name) for name, c in
+          _confidence_columns(F.col("confidence_base"), F.col("confidence_points")).items()],
         F.lit(True).alias("is_alert"),
         F.format_string("%s: %s on %s, user %s", "title", "evidence", "computer",
                         F.coalesce("user", F.lit("unknown"))).alias("message"),
@@ -177,14 +197,33 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR):
         F.struct(F.concat_ws("\n", "response").alias("desc")).alias("remediation"),   # the rule's response steps
         F.struct(F.lit(OCSF_VERSION).alias("version"),
                  F.struct(F.lit("cyber-quest detections").alias("name")).alias("product")).alias("metadata"),
-        F.col("details").alias("unmapped"))                            # the rule's own triage columns (JSON)
+        F.struct(F.col("details").alias("rule_columns"),                # the rule's own triage columns (JSON)
+                 F.struct(F.col("confidence_base").alias("base"),       # how the score was made
+                          F.col("confidence_points").alias("points")).alias("confidence")).alias("unmapped"))
+
+
+def _confidence_columns(base, points):
+    """{name: column} for OCSF confidence_id, confidence, confidence_score, from the base and the points.
+    No base (the rule has no [confidence]): score NULL, confidence Unknown (0)."""
+    total = base + F.aggregate(points, F.lit(0), lambda acc, p: acc + p["points"])
+    score = F.when(base.isNotNull(), F.least(F.lit(100), total))   # when: least() skips NULL, so least(100, NULL) = 100
+    band_id, band_name = F.lit(0), F.lit("Unknown")
+    for low, cid, name in reversed(CONFIDENCE_BANDS):          # Low first, so the highest band wins
+        band_id = F.when(score >= low, cid).otherwise(band_id)
+        band_name = F.when(score >= low, name).otherwise(band_name)
+    return {"confidence_id": band_id, "confidence": band_name, "confidence_score": score}
 
 
 ALERT_FLAT_SQL = """
 CREATE OR REPLACE TEMP VIEW alert_flat AS
 SELECT finding_info.uid                               AS alert_id,
        time_dt                                        AS created_time,
-       status, severity, confidence,
+       status, severity, confidence, confidence_score,
+       -- why: the base, then every point with its reason
+       CASE WHEN unmapped.confidence.base IS NOT NULL THEN
+            concat(array(concat(unmapped.confidence.base, ' base: the rule matched')),
+                   transform(unmapped.confidence.points, p -> concat('+', p.points, ' ', p.reason)))
+       END                                            AS confidence_reasons,
        finding_info.analytic.uid                      AS rule_id,
        finding_info.title                             AS title,
        transform(finding_info.attacks, a -> coalesce(a.sub_technique.uid, a.technique.uid)) AS attack,
@@ -230,9 +269,9 @@ def urlhaus_host(host, auth_key, timeout=10):
         return json.loads(response.read().decode("utf-8"))
 
 
-def _result(domain, verdict, summary, checked, src_url=None, answer=None):
+def _result(domain, verdict, summary, checked, src_url=None, answer=None, blocklists=()):
     return {"domain": domain, "provider": "URLhaus", "verdict": verdict, "summary": summary,
-            "src_url": src_url, "checked_ms": int(checked.timestamp() * 1000),
+            "src_url": src_url, "checked_ms": int(checked.timestamp() * 1000), "blocklists": list(blocklists),
             "data": json.dumps({"verdict": verdict, "answer": answer})}
 
 
@@ -261,7 +300,7 @@ def _from_urlhaus(domain, answer, checked):
         parts.append("tags: " + ", ".join(tags[:10]))
     if blocklists:
         parts.append("blocklists: " + ", ".join(blocklists))
-    return _result(domain, "listed", "; ".join(parts), checked, link, answer)
+    return _result(domain, "listed", "; ".join(parts), checked, link, answer, blocklists)
 
 
 def lookup_domains(domains, auth_key=None, lookup=urlhaus_host, now=None):
@@ -284,16 +323,53 @@ def lookup_domains(domains, auth_key=None, lookup=urlhaus_host, now=None):
     return results
 
 
-def add_threat_intel(spark, findings, ti):
-    """Put each domain's threat-intel result on the alerts that carry that domain (OCSF enrichments)."""
-    rows = [(d, r["provider"], r["summary"], r["src_url"], r["checked_ms"], r["data"]) for d, r in ti.items()]
+def ti_points(result, shared_service=False):
+    """The confidence points of one threat-intel result: [(points, reason)].
+    Only a listing adds points: x the source's reliability, x SHARED_SERVICE_FACTOR on a shared service.
+    Any other verdict gives one 0-point line, so the analyst still sees that threat intel was asked."""
+    provider, verdict = result["provider"], result["verdict"]
+    if verdict != "listed":
+        return [(0, f"threat intel: {provider} {verdict}, 0 points (a clean or missing answer is not proof of safety)")]
+    grade, weight = TI_SOURCE_RELIABILITY[provider]
+    factor = weight * (SHARED_SERVICE_FACTOR if shared_service else 1)
+    how = f"x {weight} source reliability {grade}" + (
+        f" x {SHARED_SERVICE_FACTOR} shared service" if shared_service else "")
+    points = [(round(TI_POINTS["listed"] * factor),
+               f"threat intel: {provider} lists malware URLs on this host ({TI_POINTS['listed']} {how})")]
+    if result.get("blocklists"):
+        points.append((round(TI_POINTS["blocklisted"] * factor),
+                       f"threat intel: on blocklist(s) {', '.join(result['blocklists'])}, reported by {provider} "
+                       f"({TI_POINTS['blocklisted']} {how})"))
+    return points
+
+
+def shared_service_domains(spark):
+    """Domains the shared view dns_lookup marks as file-sharing services (lookups/file_sharing_domains.txt):
+    the same list and the same matching as the rule, so it is not written twice."""
+    rows = spark.table("dns_lookup").where("is_file_sharing_domain").select("query_name_lc").distinct().collect()
+    return {r.query_name_lc for r in rows}
+
+
+def add_threat_intel(spark, findings, ti, shared_services=None):
+    """Put each domain's threat-intel result on the alerts that carry that domain (OCSF enrichments),
+    and replace the alert's threat-intel points in the confidence score with the points of this result.
+    shared_services: domains that count as shared services (default: shared_service_domains(spark))."""
+    shared = shared_service_domains(spark) if shared_services is None else set(shared_services)
+    rows = [(d, r["provider"], r["summary"], r["src_url"], r["checked_ms"], r["data"],
+             [(p, reason, "threat_intel") for p, reason in ti_points(r, d in shared)]) for d, r in ti.items()]
     answers = (spark.createDataFrame(rows, "ti_domain string, provider string, short_desc string, "
-                                           "src_url string, created_time bigint, data string")
-                    .select("ti_domain", F.array(F.struct(
+                                           f"src_url string, created_time bigint, data string, ti_points {CONFIDENCE_POINTS}")
+                    .select("ti_domain", "ti_points", F.array(F.struct(
                         F.lit("query.hostname").alias("name"), F.col("ti_domain").alias("value"),
                         "provider", F.lit("threat_intel").alias("type"), "short_desc", "src_url",
                         "created_time", "data")).cast(ENRICHMENTS).alias("ti")))
     domain = F.lower(F.col("evidences")[0]["query"]["hostname"])
-    return (findings.join(F.broadcast(answers), domain == F.col("ti_domain"), "left")
-                    .withColumn("enrichments", F.coalesce("ti", "enrichments"))
-                    .drop("ti_domain", "ti"))
+    old = F.col("unmapped.confidence.points")
+    points = F.when(F.col("ti_points").isNull(), old).otherwise(       # no answer for this alert: keep its points
+        F.concat(F.filter(old, lambda p: p["source"] != "threat_intel"), F.col("ti_points")))
+    scored = (findings.join(F.broadcast(answers), domain == F.col("ti_domain"), "left")
+                      .withColumn("enrichments", F.coalesce("ti", "enrichments"))
+                      .withColumn("unmapped", F.col("unmapped").withField("confidence.points", points)))
+    return (scored.withColumns(_confidence_columns(F.col("unmapped.confidence.base"),
+                                                   F.col("unmapped.confidence.points")))
+                  .drop("ti_domain", "ti", "ti_points"))

@@ -1,0 +1,13 @@
+# Public file-sharing services that attackers use to host payloads (Part 3: confidence score).
+# A domain matches if it IS one of these or is a TRUE sub-domain (same rule as allowed_domains.txt).
+# Sources: MITRE ATT&CK T1608.001 (Stage Capabilities: Upload Malware) names MediaFire, OneDrive and
+# Dropbox; Sophos and Zscaler report payloads on Discord's CDN; Microsoft reports payloads on GitHub.
+# A starting list: review it before production. Company services (sharepoint.com) are NOT here on
+# purpose: Office opens them all day, so they say nothing about this alert.
+mediafire.com
+dropbox.com
+dropboxusercontent.com
+onedrive.live.com
+1drv.ms
+cdn.discordapp.com
+raw.githubusercontent.com
