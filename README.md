@@ -2,8 +2,8 @@
 
 > **This submission:** Parts 1–3 are in [`template_notebook.ipynb`](template_notebook.ipynb); the design
 > process is written up in [`SOLUTION.md`](SOLUTION.md) (PEAK phases). Companion docs:
-> [`PART1_APPROACH.md`](PART1_APPROACH.md) (load / parse / validate) and
-> [`PRODUCTION_NOTES.md`](PRODUCTION_NOTES.md) (known limits and how I'd productionize).
+> [`docs/PART1_APPROACH.md`](docs/PART1_APPROACH.md) (field-selection deep-dive) and
+> [`docs/PRODUCTION_NOTES.md`](docs/PRODUCTION_NOTES.md) (known limits and how I'd productionize).
 > Detections are in `detections/*.toml`, analytics in `hunts/*.toml`, shared logic in
 > `sysmon_pipeline.py` / `usecases.py` / `alerting.py`. Tests: `python -m unittest discover -s tests`
 > (run in CI). AI usage is documented in `SOLUTION.md`.

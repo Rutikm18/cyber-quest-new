@@ -1,7 +1,7 @@
 # Part 1 Approach: Load and Parse the Sysmon Sample
 
-> DRAFT for my README. I must be able to explain every line in the interview, so rewrite it in my own words.
-> Numbers below were measured on the sample file. Field tiers A and B were reviewed and approved, then implemented and tested.
+> Field-selection deep-dive for Part 1 (load, parse, validate). The main write-up is **SOLUTION.md**;
+> this is the detailed field-tier reasoning behind it. Numbers were measured on the sample file.
 
 ## Frameworks I followed
 
