@@ -1,0 +1,33 @@
+id = "hunt_logon_session"
+title = "Every program in one logon session, and what it did in a time window"
+version = 1
+description = """
+Links what one person did by hand: every program started in the same logon session (Event 1
+LogonId) as the alerted process, with what each did inside the window. A program started BEFORE
+the window still shows if it acted inside it (filter on event time, not start time). Its process
+access (Event 10) counts too. Use: how did the file get there (before) and what came next (after).
+"""
+
+[params]
+computer = ""                    # empty = required: take them from the alert
+logon_id = ""
+start = ""                       # 'yyyy-MM-dd HH:mm:ss.SSS', UTC
+end = ""
+
+[query]
+sql = '''
+SELECT p.proc_start_time AS started, p.image_name, p.parent_image_name, p.command_line,
+       p.current_directory, p.integrity_level,
+       COUNT(*)                          AS events_in_window,
+       MIN(e.event_time)                 AS first_in_window,
+       MAX(e.event_time)                 AS last_in_window,
+       sort_array(collect_set(e.event_code)) AS event_codes,
+       p.process_guid
+FROM proc_start p
+JOIN event_actor e ON e.computer = p.computer AND e.actor_guid = p.process_guid   -- GUIDs: per host
+WHERE p.computer = :computer AND p.logon_id = :logon_id
+  AND e.event_time BETWEEN CAST(:start AS TIMESTAMP) AND CAST(:end AS TIMESTAMP)
+GROUP BY p.proc_start_time, p.image_name, p.parent_image_name, p.command_line,
+         p.current_directory, p.integrity_level, p.process_guid
+ORDER BY first_in_window
+'''

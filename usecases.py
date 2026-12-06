@@ -256,16 +256,28 @@ _IN_LIST = ("coalesce(exists({list}.domains, w -> e.query_name_lc = w "
 BUILDING_BLOCKS = {
     "proc_start": ("Process start (Event 1), one row per process", """
 SELECT computer, process_guid, event_time AS proc_start_time, user, command_line,
-       parent_image, sha256, lower(original_file_name) AS original_file_name_lc
+       parent_image, sha256, lower(original_file_name) AS original_file_name_lc,
+       image_name, parent_image_name, logon_id, current_directory, integrity_level
 FROM (SELECT *, row_number() OVER (PARTITION BY computer, process_guid      -- one row per process,
                                    ORDER BY event_time, event_record_id) AS rn  -- even if Event 1 repeats
       FROM sysmon_silver WHERE event_code = 1)
 WHERE rn = 1
 """),
     "net_out": ("Outbound network connection (Event 3, initiated = true)", """
-SELECT computer, process_guid, event_time, dest_ip, dest_port
+SELECT computer, process_guid, image_name, event_time, dest_ip, dest_port
 FROM sysmon_silver
 WHERE event_code = 3 AND initiated = true
+"""),
+    "event_actor": ("Every event + the process that DID it (Event 10 names it in source_*) + is it a "
+                    "monitoring agent (full path on lookups/agent_processes.txt)?", """
+SELECT e.*,
+       coalesce(e.process_guid, e.source_process_guid)                              AS actor_guid,
+       coalesce(e.image_name, lower(substring_index(e.source_image, char(92), -1)))  AS actor_name,
+       -- the FULL path, not the file name: a program named splunkd.exe in a Temp folder is not an agent.
+       -- Tagged, never removed: the analyst decides what to ignore.
+       coalesce(lower(coalesce(e.image, e.source_image)) IN (SELECT value FROM lkp_agent_processes), false)
+                                                                                     AS is_agent
+FROM sysmon_silver e
 """),
     "event_context": ("Every event + who started its process and how (from Event 1)", """
 SELECT e.*,

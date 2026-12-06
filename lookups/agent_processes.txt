@@ -1,0 +1,20 @@
+# Monitoring / management agents on the hosts (Part 2 scoping hunts): their events are TAGGED
+# is_agent = true in the event_actor view, never removed, so the analyst can set them aside.
+# FULL paths on purpose (lower-case when loaded): a program named splunkd.exe anywhere else, for
+# example in a Temp folder, is NOT tagged. Taken from this data's own process list; review per site.
+# Splunk Universal Forwarder (log collection) and its Stream add-on
+c:\program files\splunkuniversalforwarder\bin\splunkd.exe
+c:\program files\splunkuniversalforwarder\bin\splunk-winevtlog.exe
+c:\program files\splunkuniversalforwarder\bin\splunk-powershell.exe
+c:\program files\splunkuniversalforwarder\bin\splunk-regmon.exe
+c:\program files\splunkuniversalforwarder\bin\splunk-admon.exe
+c:\program files\splunkuniversalforwarder\bin\splunk-monitornohandle.exe
+c:\program files\splunkuniversalforwarder\bin\splunk-netmon.exe
+c:\program files\splunkuniversalforwarder\bin\splunk-winprintmon.exe
+c:\program files\splunkuniversalforwarder\etc\apps\splunk_ta_stream\windows_x86_64\bin\streamfwd.exe
+# Nextron Aurora (Sigma-based endpoint agent)
+c:\program files\aurora-agent\aurora-agent.exe
+# AWS Systems Manager agent (the lab runs on EC2)
+c:\program files\amazon\ssm\amazon-ssm-agent.exe
+# Sysmon itself
+c:\windows\sysmon64.exe

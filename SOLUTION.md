@@ -6,10 +6,13 @@ The hypothesis holds. One alert, `ALERT-000001`: **severity High, confidence 75/
 
 | Time (UTC, 2023-01-27) | Event on `win-host-ctus-attack-range-212` |
 |---|---|
-| 11:29:57 | 7-Zip extracts files into `C:\Temp\asyncrat\loader\` |
+| 11:29:44 | 7-Zip (opened by the user from Explorer) extracts an archive into `C:\Temp\` |
+| 11:29:57 | 7-Zip extracts files into `C:\Temp\asyncrat\loader\` (same logon session as Word) |
 | 11:30:11 | user opens `asyncrat.doc` in Word (parent `explorer.exe`) |
 | 11:30:14.523 | Word looks up `www.mediafire.com`, 2.7 s after it started |
 | 11:30:14.528 | Word connects to `104.16.54.48:443`, an IP the lookup returned (3 connections in total) |
+| 11:30:15–16 | Word's web cache (`INetCache\Content.MSO`) gets 2 files, deleted at once; their SHA-256 is logged |
+| after 11:31:06 | nothing: no child process, no new program, no other outbound traffic, no autostart (data ends 11:34:46) |
 
 ## How to run
 
@@ -18,7 +21,7 @@ pip install -r requirements.txt            # Java 17+ also needed
 cp .env.example .env                        # optional: URLhaus key (git ignores .env)
 set -a; source .env; set +a                 # without a key, threat intel shows not_checked
 jupyter notebook template_notebook.ipynb    # Kernel -> Restart & Run All
-python -m unittest discover -s tests        # 96 tests
+python -m unittest discover -s tests        # 111 tests
 ```
 
 | Path | Contents |
@@ -26,8 +29,9 @@ python -m unittest discover -s tests        # 96 tests
 | `sysmon_pipeline.py` | Part 1: load, parse, data-quality checks |
 | `detections/`, `hunts/`, `lookups/` | Part 2: rules, analytics queries and lists, as files |
 | `usecases.py` | Part 2: loads, checks and runs those files |
+| `investigate.py` | Part 2 R2: one call that scopes an alert (chains the scoping hunts) |
 | `alerting.py` | Part 3: OCSF, alert table, threat intel, confidence score |
-| `tests/` | 96 unit tests (no network) |
+| `tests/` | 111 unit tests (no network) |
 
 ---
 
@@ -76,6 +80,9 @@ Throughout: look at the data before deciding, check claims against primary sourc
 | Proof step | same process → outbound connection to an IP **this** lookup returned, within 60 s → `confirmed`, severity Medium → High | a lookup alone is noisy (Splunk ships the basic rule as Hunting) | confirmed, 5 ms later |
 | Rules as files | each rule is one TOML file: SQL, status, severity, ATT&CK, ADS, `expected_on_sample`; shared logic written once as views | reviewed in git like code; the same file runs in the notebook, the tests and a job | `det_004` (Office → a script interpreter / LOLBin) added as a 2nd production rule for the main maldoc TTP (0 on this clean sample); 2 more kept `experimental` (fire only on installers here) |
 | Validate | the real sample must give exactly 1 alert; small example logs that must and must not alert | the sample has one attack; edge cases need their own logs | tests + notebook assertion |
+| Scope in one call (R2) | `investigate(spark, alerts)`: process → files → IP spread → logon session → host window → log coverage, each step fed from the alert row; a step that cannot run is skipped with the reason, a failing step does not stop the rest; read-only | one click for the analyst, but every step stays a small, tested hunt file that can be run alone | the full chain from 7-Zip to Word to MediaFire, and what the logs cannot show |
+
+**Scoping traps the R2 hunts handle:** a shared CDN address also serves other sites (`other_domains_on_ip`); an IP points to a domain only near its lookup (`hours_around_lookup`); a connection with no logged lookup (DNS cache) is still found (`looked_up_domain = false`); a process started before the window but acting inside it still counts (filter on event time); Event 10 names its actor in `source_*`; agents are tagged by **full path** (a `splunkd.exe` in a Temp folder is not an agent) and never removed; the window is computed in Spark, because Python would shift it to the laptop's time zone.
 
 **Rule details that prevent silent misses or false matches:**
 
@@ -171,22 +178,44 @@ The hypothesis says an Office app, opened from a phishing attachment, makes a su
 ![B6: response pivot](evidence/b6-pivot.png)
 
 ### B7. Where did the document come from?
-- **Source:** data profiling in Part 1. No notebook cell shows this.
-- **Finding:** at 11:29:57, 14 s before Word opened the document, 7-Zip (`7zG.exe`) extracted files into `C:\Temp\asyncrat\loader\`. That is consistent with an archive delivered as an attachment. The archive's name is not logged, and there are no email logs, so delivery by email is inferred, not shown.
+- **Cell:** 2.13 scoping R2 `[14]`, step 4 (`hunt_logon_session`)
+- **Finding:** in Word's logon session (`0x24446e`, the built-in Administrator, High integrity), 7-Zip's window (`7zG.exe`, started by Explorer) extracted an archive into `C:\Temp\` at 11:29:44 and files into `C:\Temp\asyncrat\loader\` at 11:29:57; Word opened `asyncrat.doc` from that folder 14 s later. Two extractions in a row fit an archive inside an archive, a common way to hide a document from scanners. The archive's name is not logged (`-ai#7zMap…` is an in-memory list) and there are no email logs, so delivery by email is inferred, not shown.
+- **Look-alike in the same session:** at 11:22, 7-Zip extracted `OfficeSetup.exe` into `C:\Temp\` the same way: that is the lab installing Office (it also explains why this was Word's first run).
 
-### B8. What does the analyst receive?
-- **Cells:** 3.2 alert table `[15]`, 3.3 threat intel `[16]`, 3.4 confidence `[17]`
+![B7: logon session](evidence/b7-session.png)
+
+### B8. Did it spread, and what can the logs not show?
+- **Cell:** 2.13 scoping R2 `[14]`, steps 2, 3, 5, 6
+- **Spread (step 3):** only Word, on one host, connected to the MediaFire IPs; no other program and no other host.
+- **Files (step 2):** right after the MediaFire connection Word wrote and deleted 2 files in its web cache (`INetCache\Content.MSO`: `1ED02ABF.wmf` and `A9AA4225.wmf`, same SHA-256 `591890CB…B612C4D7`; then `E99D19E2.png`). They are the only file hashes linked to the download. Sysmon tried to keep a copy and failed (`Archived: false - insufficient disk space`).
+- **Host (step 5):** after Word opened, the only programs active on the host are Word, Windows services and the tagged agents (Splunk, Aurora, AWS SSM, Sysmon). No AsyncRAT default ports (6606, 7707, 8808), nothing run from a user-writable folder, no autostart write, nothing touching LSASS except the agents.
+- **Coverage (step 6):** image loads (Event 7) 4 in the whole window and none from Word, so a macro engine loading would not be seen; the downloaded-from-internet mark (Event 15) 0; file creates are logged only for some extensions (no `.doc`, `.zip`, `.wmf`); the domain controller logs no DNS. "Nothing found" therefore means "nothing in what was logged".
+- **Why every IOC checks clean in threat intel:** MediaFire is a legitimate service (feeds list URLs, not the domain), the IPs are shared Cloudflare addresses, the cache files are images, and a lab sample that was never uploaded is unknown, not safe. The detection works because it matches behaviour, not reputation.
+
+![B8: scoping summary and log coverage](evidence/b8-scoping.png)
+
+### B9. What does the analyst receive?
+- **Cells:** 3.2 alert table `[16]`, 3.3 threat intel `[17]`, 3.4 confidence `[18]`
 - **Finding:**
   - **the alert:** `ALERT-000001`, with who, what, when and the numbered next steps;
   - **threat intel:** the URLhaus verdict for `www.mediafire.com`;
   - **confidence:** 75 (30 base + 25 proof + 10 timing + 10 file-sharing domain), plus any threat-intel points.
 
-![B8a: alert row](evidence/b8a-alert.png)
-![B8b: threat intel](evidence/b8b-threat-intel.png)
-![B8c: confidence reasons and queue](evidence/b8c-confidence.png)
+![B9a: alert row](evidence/b9a-alert.png)
+![B9b: threat intel](evidence/b9b-threat-intel.png)
+![B9c: confidence reasons and queue](evidence/b9c-confidence.png)
 
 ### Verdict
-The hypothesis is **supported**. An Office document opened by the user made Word resolve a public file-sharing domain and connect to it within seconds, which is the behaviour the hypothesis predicts. The phishing email itself is not in the data.
+The hypothesis is **supported**. An Office document opened by the user made Word resolve a public file-sharing domain and connect to it within seconds, which is the behaviour the hypothesis predicts.
+
+| Certainty | What |
+|---|---|
+| **Confirmed** (in the logs) | the user extracted archives with 7-Zip, opened `asyncrat.doc` from the extracted folder, Word looked up MediaFire 2.7 s later, connected 5 ms after that and fetched web-cache files |
+| **Likely** (fits, not proven) | the document loads remote content from MediaFire; an archive inside an archive |
+| **Not seen** (in what was logged) | a macro, a child process, a dropped program, persistence, C2 traffic, spread to other hosts |
+| **Unknown** (not in the data) | the email, the archive's name, the full URL, the document's hash, anything after 11:34:46 |
+
+Next, outside this data: collect `asyncrat.doc` (still in `C:\Temp\asyncrat\loader\`), hash it and check it for macros and external links; proxy logs for the full URL; email logs for the sender.
 
 ---
 
@@ -194,7 +223,7 @@ The hypothesis is **supported**. An Office document opened by the user made Word
 
 | Check | Covers | Result |
 |---|---|---|
-| Unit tests (Python 3.10 and 3.13) | parser, quality gate, every rule on the sample and on edge-case logs (incl. `det_004` TP/TN), OCSF fields, ids, score bands and cap, idempotent sink, threat intel and domain age with faked answers | 96 pass |
+| Unit tests (Python 3.10 and 3.13) | parser, quality gate, every rule on the sample and on edge-case logs (incl. `det_004` TP/TN), OCSF fields, ids, score bands and cap, idempotent sink, threat intel and domain age with faked answers, the R2 scoping hunts (sample + edge cases) and the playbook (skip, failure, time zone) | 111 pass |
 | Planted bugs | broke the code one place at a time, after a clean baseline run | every planted bug that applied was caught, after adding the one missing test the first run revealed |
 | Notebook assertions | detection result, data quality | stop the run on any change |
 
@@ -206,6 +235,7 @@ The hypothesis is **supported**. An Office document opened by the user made Word
 | one recorded attack | replay variants in a lab (Atomic Red Team T1566.001, T1204.002) |
 | blind spots: child process makes the call (now covered by `det_004`), direct-IP connection, DNS-over-HTTPS or proxy, payload on an allowlisted Microsoft service | separate rules; proxy logs |
 | no email or proxy logs | delivery is inferred; the full URL is unknown |
+| Sysmon coverage: file creates only for some extensions, almost no image loads, no Event 15, archive disk full, no DNS on the domain controller | log `.doc`/`.zip` creates and Office image loads, turn on Event 15, give the archive space, enable DNS logging on the DC |
 | live URLhaus lookup not run in my build environment | tested with faked answers; verify with a real key |
 
 ## Use of AI
@@ -216,5 +246,5 @@ I used **Claude (Claude Code)** as a pair programmer and research assistant. I s
 |---|---|
 | **Example instructions** | "Before implementing anything, do research, verify, find the best option, then implement." · "Ask me before any design decision. Say clearly what you changed and what you did not verify." · "I must be able to explain every line in the interview." |
 | **Helped with** | research on how vendors detect this; checking claims against primary sources (OCSF schema, Sysmon DNS codes, URLhaus API, Splunk/Elastic docs); PySpark/SQL; tests; planted-bug runs; notebook text |
-| **Got wrong (caught)** | reported "25 of 25 bugs caught" while its test runner was broken; fixed with a mandatory clean baseline, and the re-run exposed a real test gap · `least(100, NULL)` = 100 in Spark rated unscored rules High; caught by a test · claimed Splunk CIM has no alert model; removed · a Spark window that moved all alerts into one partition (warning noise); replaced · a field miscount, a duplicate-column join crash, local time instead of UTC |
+| **Got wrong (caught)** | reported "25 of 25 bugs caught" while its test runner was broken; fixed with a mandatory clean baseline, and the re-run exposed a real test gap · `least(100, NULL)` = 100 in Spark rated unscored rules High; caught by a test · claimed Splunk CIM has no alert model; removed · a Spark window that moved all alerts into one partition (warning noise); replaced · a field miscount, a duplicate-column join crash, local time instead of UTC · R2 printed the alert time in the laptop's time zone (now computed in Spark, with a test) · a planted bug (process ID matched without its host) passed the first R2 tests; a test was added |
 | **Verified myself** | event counts, the Word timeline, every number in this document against the notebook output |

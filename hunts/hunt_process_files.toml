@@ -1,0 +1,33 @@
+id = "hunt_process_files"
+title = "Files one process created or deleted, by folder, with their SHA-256"
+version = 1
+description = """
+Event 11 (file created) and Events 23/26 (file deleted). Deletes carry the file's hash, so they are
+often the ONLY file evidence when the Sysmon config does not log creates for that file type
+(here: Word's web cache, INetCache\\Content.MSO). One row per action and folder, up to 5 examples.
+"""
+
+[params]
+computer = ""                    # empty = required: take them from the alert
+process_guid = ""
+
+[query]
+sql = '''
+SELECT action, folder, COUNT(*) AS files, MIN(event_time) AS first_seen, MAX(event_time) AS last_seen,
+       COUNT(DISTINCT sha256) AS distinct_sha256,
+       slice(sort_array(collect_set(concat_ws(' sha256=', file_name, sha256))), 1, 5) AS examples
+FROM (
+    SELECT CASE WHEN event_code = 11 THEN 'created' ELSE 'deleted' END       AS action,
+           substring_index(target_filename, char(92), -1)                    AS file_name,
+           -- the path without the file name (char(92) = backslash: no escaping needed); a random
+           -- temp sub-folder (TCD5975.tmp, TCD5976.tmp, ...) becomes *.tmp, so 50 of them are ONE row
+           regexp_replace(substring(target_filename, 1,
+                                    length(target_filename) - length(substring_index(target_filename, char(92), -1))),
+                          '[^\\\\]+[.]tmp(?=\\\\$)', '*.tmp')     AS folder,  -- (?=...) keeps the closing backslash out of the match
+           event_time, sha256
+    FROM sysmon_silver
+    WHERE event_code IN (11, 23, 26) AND computer = :computer AND process_guid = :process_guid
+)
+GROUP BY action, folder
+ORDER BY first_seen
+'''

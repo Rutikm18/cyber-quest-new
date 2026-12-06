@@ -1,0 +1,54 @@
+id = "hunt_ioc_ip_pivot"
+title = "Every connection, on any host, to the IPs a domain resolved to"
+version = 1
+description = """
+Start from an alert's domain. Its IPs come from the DNS answers in the data; then every outbound
+connection to those IPs by ANY program on ANY host, also from programs that never looked the domain
+up (DNS cache, a connection straight to the IP): looked_up_domain = false. Read with care: a shared
+address (a CDN such as Cloudflare) also serves other sites (other_domains_on_ip), and an IP points
+to the domain only near the time it was looked up (hours_around_lookup).
+"""
+
+[params]
+domain = ""                      # empty = required: take it from the alert
+hours_around_lookup = 24         # an IP counts as the domain's only this long before/after its lookups
+
+[query]
+sql = '''
+WITH answers AS (            -- the IPs the domain resolved to (any host), and when
+    SELECT ip, MIN(event_time) AS first_lookup, MAX(event_time) AS last_lookup
+    FROM dns_lookup LATERAL VIEW explode(query_ips) a AS ip
+    WHERE query_name_lc = lower(:domain)
+    GROUP BY ip
+),
+looked_up AS (               -- the processes that looked the domain up themselves
+    SELECT DISTINCT computer, process_guid FROM dns_lookup WHERE query_name_lc = lower(:domain)
+),
+shared AS (                  -- other domains seen on the same IP: a shared address is a weak IOC
+    SELECT ip, sort_array(collect_set(query_name_lc)) AS other_domains
+    FROM dns_lookup LATERAL VIEW explode(query_ips) a AS ip
+    WHERE query_name_lc <> lower(:domain)
+    GROUP BY ip
+),
+hits AS (
+    SELECT n.computer, n.image_name, n.process_guid, n.dest_ip, n.dest_port,
+           COUNT(*) AS connections, MIN(n.event_time) AS first_seen, MAX(n.event_time) AS last_seen,
+           CAST(round((unix_millis(MIN(n.event_time)) - unix_millis(MIN(a.first_lookup))) / 1000.0, 3) AS DOUBLE)
+               AS seconds_after_first_lookup          -- negative: it connected BEFORE any lookup
+    FROM net_out n
+    JOIN answers a
+      ON n.dest_ip = a.ip
+     AND n.event_time BETWEEN a.first_lookup - make_dt_interval(0, :hours_around_lookup)
+                          AND a.last_lookup  + make_dt_interval(0, :hours_around_lookup)
+    GROUP BY n.computer, n.image_name, n.process_guid, n.dest_ip, n.dest_port
+)
+SELECT h.computer, h.image_name, h.dest_ip, h.dest_port, h.connections, h.first_seen, h.last_seen,
+       h.seconds_after_first_lookup,
+       l.process_guid IS NOT NULL               AS looked_up_domain,
+       coalesce(s.other_domains, array())       AS other_domains_on_ip,
+       h.process_guid
+FROM hits h
+LEFT JOIN looked_up l ON l.computer = h.computer AND l.process_guid = h.process_guid   -- GUIDs: per host
+LEFT JOIN shared s    ON s.ip = h.dest_ip
+ORDER BY h.first_seen
+'''

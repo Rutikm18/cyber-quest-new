@@ -1,0 +1,30 @@
+id = "hunt_time_window"
+title = "What happened on one host in a time window, one row per program"
+version = 1
+description = """
+Everything on one host between start and end, one row per program: its event types, counts, first
+and last time, and up to 3 example targets. Monitoring agents (lookups/agent_processes.txt, by full
+path) are TAGGED is_agent = true and listed last, never removed. Read with hunt_log_coverage: an
+event type that was not logged cannot show that something did NOT happen.
+"""
+
+[params]
+computer = ""                    # empty = required: take them from the alert
+start = ""                       # 'yyyy-MM-dd HH:mm:ss.SSS', UTC
+end = ""
+
+[query]
+sql = '''
+SELECT e.actor_name, sort_array(collect_set(e.event_code)) AS event_codes, COUNT(*) AS events,
+       COUNT(DISTINCT e.actor_guid) AS processes,
+       MIN(e.event_time) AS first_seen, MAX(e.event_time) AS last_seen,
+       slice(sort_array(collect_set(coalesce(e.query_name, e.dest_ip, e.target_filename, e.target_object,
+                                             e.target_image, e.pipe_name, e.image_loaded, e.command_line))),
+             1, 3) AS examples,
+       e.is_agent
+FROM event_actor e
+WHERE e.computer = :computer
+  AND e.event_time BETWEEN CAST(:start AS TIMESTAMP) AND CAST(:end AS TIMESTAMP)
+GROUP BY e.actor_name, e.is_agent
+ORDER BY e.is_agent, first_seen
+'''

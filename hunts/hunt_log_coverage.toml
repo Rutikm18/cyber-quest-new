@@ -1,0 +1,31 @@
+id = "hunt_log_coverage"
+title = "Which Sysmon event types were logged on one host in a time window"
+version = 1
+description = """
+What the logs CAN show: every Sysmon event type the hunts use, with how many were logged on the host
+in the window (0 = not logged). Read it before saying "nothing happened": with 0 file-create or
+image-load events, a dropped file or a macro would not be seen at all.
+"""
+
+[params]
+computer = ""                    # empty = required: take them from the alert
+start = ""                       # 'yyyy-MM-dd HH:mm:ss.SSS', UTC
+end = ""
+
+[query]
+sql = '''
+WITH types(event_code, what) AS (VALUES
+    (1, 'process start'), (3, 'network connection'), (7, 'image (DLL) loaded, e.g. a macro engine'),
+    (8, 'remote thread (injection)'), (10, 'process access'), (11, 'file created'),
+    (12, 'registry key created/deleted'), (13, 'registry value set'),
+    (15, 'file stream: the downloaded-from-internet mark'), (17, 'pipe created'), (18, 'pipe connected'),
+    (22, 'DNS query'), (23, 'file deleted (with hash)'), (26, 'file delete logged (with hash)')
+)
+SELECT t.event_code, t.what, COUNT(e.event_code) AS events      -- COUNT of a column: 0 when none
+FROM types t
+LEFT JOIN sysmon_silver e
+       ON e.event_code = t.event_code AND e.computer = :computer
+      AND e.event_time BETWEEN CAST(:start AS TIMESTAMP) AND CAST(:end AS TIMESTAMP)
+GROUP BY t.event_code, t.what
+ORDER BY t.event_code
+'''
