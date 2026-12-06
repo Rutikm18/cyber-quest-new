@@ -1,19 +1,37 @@
 id = "det_003_network_from_user_writable_dir"
 title = "Program in a user-writable folder connected out"
-version = 1
-status = "experimental"          # not tuned yet: noisy on real networks
+version = 2
+status = "experimental"          # not tuned: noisy on real networks
 severity = "low"
 attack = ["T1105", "T1071"]
-description = "An outbound connection from a program that lives in Temp, AppData, Downloads or Users\\Public."
-false_positives = ["per-user installs (Teams, Zoom, browsers in AppData)"]
 expected_on_sample = 6
+
+[ads]
+goal = "Find a program that runs from a folder any user can write to (Temp, AppData, Downloads, Users\\Public) and connects out: dropped payloads often run from there."
+strategy = "Outbound network connections (Event 3, initiated = true) whose program path contains a folder from lookups/user_writable_dirs.txt. Add who and what from the process start (Event 1). evidence = destination ip:port."
+technical_context = "Matches the program path with contains() on lower-case text. Outbound only (initiated = true). confirmed is empty: the connection itself is the evidence."
+blind_spots = [
+    "a payload that runs from a system folder, or injects into a normal program",
+    "a payload that runs from a folder missing from the list",
+]
+false_positives = [
+    "installers run from Temp (here: OfficeSetup.exe, all 6 alerts)",
+    "per-user installs in AppData (Teams, Zoom, browsers)",
+]
+validation = "6 alerts on the sample, all C:\\Temp\\OfficeSetup.exe (the Office installer). Not tuned yet, so experimental."
+priority = "Low alone. Higher with a signer or hash check, or when the same process has another alert."
+response = [
+    "check the program: signer, hash, who wrote it to disk (Event 11)",
+    "hunt_process_activity with the alert's computer + process_guid",
+]
 
 [query]
 sql = '''
-SELECT n.event_time, n.computer, n.event_record_id, n.process_guid,
+SELECT n.event_time, n.computer,
        coalesce(p.user, n.user) AS user, n.image, p.command_line,
        concat(n.dest_ip, ':', n.dest_port) AS evidence,
-       CAST(NULL AS BOOLEAN) AS confirmed
+       CAST(NULL AS BOOLEAN) AS confirmed,
+       n.process_guid, n.event_record_id
 FROM sysmon_silver n
 LEFT SEMI JOIN lkp_user_writable_dirs d ON contains(lower(n.image), d.value)
 LEFT JOIN proc_start p ON p.computer = n.computer AND p.process_guid = n.process_guid

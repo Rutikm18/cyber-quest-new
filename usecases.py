@@ -1,18 +1,34 @@
-"""Use-case library: detections and hunts stored as files, run by one loader.
+"""Use-case library: detection rules and analytics queries stored as files, chosen and run from code.
 
-    detections/*.toml   rules that create ALERTS (same output columns, tested, reviewed)
-    hunts/*.toml        analytics queries for exploring (any output shape, optional params)
-    lookups/*.txt       shared lists (one value per line, '#' = comment) -> view lkp_<name>
+    detections/*.toml   DETECTION RULES (detection engineering): they create alerts. Every rule returns
+                        the same core columns, carries a short ADS write-up, and has a status.
+    hunts/*.toml        ANALYTICS queries (hunting, baselines, response pivots): any output shape,
+                        optional inputs in [params].
+    lookups/*.txt       shared lists (one value per line, '#' = comment) -> view lkp_<file name>
 
-The files hold DATA (SQL + metadata). This module is the only CODE, and it's tested once.
-Needs Python 3.11+ (tomllib is in the standard library from 3.11).
+The Office/DNS hypothesis is ONE use case (det_001 plus the hunts it uses). A new use case = a new file.
+The files hold DATA (SQL, metadata, docs). This module is the only CODE, and it is tested once.
+Reads TOML with tomllib (standard library from Python 3.11); on Python 3.10 it uses the tomli package.
+
+Choose from code:
+    catalog(spark)                           what exists
+    describe(id) / get_sql(id)               read a use case: its documentation / its SQL
+    run_detection(spark, "det_...")          one rule, with all its columns
+    run_detections(spark)                    every 'production' rule -> one alert table
+    run_detections(spark, select=[ids])      only these rules (an experimental rule runs when named)
+    run_hunt(spark, "hunt_...", {inputs})    one analytics query
 """
 import datetime
 import json
 import os
 import re
-import tomllib
+import textwrap
 from functools import reduce
+
+try:
+    import tomllib                  # Python 3.11+
+except ModuleNotFoundError:         # Python 3.10 (e.g. the devcontainer image): same parser, separate package
+    import tomli as tomllib
 
 import pyspark.sql.functions as F
 
@@ -22,25 +38,58 @@ DETECTIONS_DIR = os.path.join(BASE_DIR, "detections")
 HUNTS_DIR = os.path.join(BASE_DIR, "hunts")
 LOOKUPS_DIR = os.path.join(BASE_DIR, "lookups")
 
-ALERT_COLUMNS = ["event_time", "computer", "event_record_id", "process_guid", "user", "image",
-                 "command_line", "evidence", "confirmed"]
+# Every rule returns these columns, so the alerts of all rules fit in ONE table (Part 3).
+# A rule may return more columns after them (its own triage details).
+ALERT_COLUMNS = ["event_time", "computer", "user", "image", "command_line",
+                 "evidence", "confirmed", "process_guid", "event_record_id"]
+RULE_INFO = ["rule_id", "rule_version", "title", "severity", "attack", "status"]   # added from the file
 SEVERITIES = {"low", "medium", "high"}
 STATUSES = {"experimental", "production", "deprecated"}
+DEFAULT_STATUSES = ("production",)                  # what runs when nothing is chosen
+PREFIX = {"detection": "det_", "hunt": "hunt_"}      # the id says which kind it is
 REQUIRED = {
-    "detection": {"id", "title", "version", "status", "severity", "attack", "description",
-                  "expected_on_sample", "query"},
+    "detection": {"id", "title", "version", "status", "severity", "attack", "expected_on_sample",
+                  "ads", "query"},
     "hunt": {"id", "title", "version", "description", "query"},
 }
-PARAM = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")   # :name, but not '::ffff' or 'a:b'
+# Palantir ADS (Alerting and Detection Strategy) headings, short form, in every rule file.
+# The ADS heading "Categorization" is the `attack` field.
+ADS_FIELDS = ["goal", "strategy", "technical_context", "blind_spots", "false_positives",
+              "validation", "priority", "response"]
+ATTACK_ID = re.compile(r"T\d{4}(\.\d{3})?")           # T1566 or T1566.001
+PARAM = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")     # :name, but not '::ffff' or 'a:b'
 
 
 class UseCaseError(Exception):
-    """A use-case file is wrong (missing field, bad value, unknown parameter...)."""
+    """A use-case file or a request is wrong (missing field, unknown id, missing input...)."""
 
 
 # ------------------------------------------------------------------ loading + checks
 def _sql_without_strings(sql):
     return re.sub(r"'[^']*'", "''", sql)           # ignore ':' inside string literals
+
+
+def _is_text(v):
+    """Non-empty text, or a non-empty list of non-empty texts."""
+    if isinstance(v, str):
+        return bool(v.strip())
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x.strip() for x in v)
+
+
+def _check_detection(name, uc):
+    if uc["severity"] not in SEVERITIES:
+        raise UseCaseError(f"{name}: severity must be one of {sorted(SEVERITIES)}")
+    if uc["status"] not in STATUSES:
+        raise UseCaseError(f"{name}: status must be one of {sorted(STATUSES)}")
+    attack = uc["attack"]
+    if not isinstance(attack, list) or not attack or not all(
+            isinstance(a, str) and ATTACK_ID.fullmatch(a) for a in attack):
+        raise UseCaseError(f"{name}: attack must be a list of ATT&CK ids like 'T1566.001', got {attack!r}")
+    if not isinstance(uc["ads"], dict):
+        raise UseCaseError(f"{name}: [ads] must be a table")
+    empty = [k for k in ADS_FIELDS if not _is_text(uc["ads"].get(k))]
+    if empty:
+        raise UseCaseError(f"{name}: [ads] needs text for {empty}")
 
 
 def load_folder(folder, kind):
@@ -60,14 +109,15 @@ def load_folder(folder, kind):
             raise UseCaseError(f"{name}: missing {sorted(missing)}")
         if uc["id"] != name[:-5]:
             raise UseCaseError(f"{name}: id '{uc['id']}' must equal the file name")
+        if not uc["id"].startswith(PREFIX[kind]):
+            raise UseCaseError(f"{name}: a {kind} id must start with '{PREFIX[kind]}'")
         if uc["id"] in seen:
             raise UseCaseError(f"{name}: duplicate id")
         seen.add(uc["id"])
+        if not isinstance(uc["query"], dict) or not isinstance(uc["query"].get("sql"), str):
+            raise UseCaseError(f"{name}: [query] needs sql = '''...'''")
         if kind == "detection":
-            if uc["severity"] not in SEVERITIES:
-                raise UseCaseError(f"{name}: severity must be one of {sorted(SEVERITIES)}")
-            if uc["status"] not in STATUSES:
-                raise UseCaseError(f"{name}: status must be one of {sorted(STATUSES)}")
+            _check_detection(name, uc)
         used = set(PARAM.findall(_sql_without_strings(uc["query"]["sql"])))
         declared = set(uc.get("params", {}))
         if used - declared:
@@ -77,15 +127,36 @@ def load_folder(folder, kind):
     return items
 
 
+def _get(kind, uc_id, folder):
+    by_id = {uc["id"]: uc for uc in load_folder(folder, kind)}
+    if uc_id not in by_id:
+        raise UseCaseError(f"no {kind} '{uc_id}'; have {sorted(by_id)}")
+    return by_id[uc_id]
+
+
+def _find(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
+    """(kind, use case) for an id; the prefix says where to look."""
+    for kind, folder in (("detection", detections_dir), ("hunt", hunts_dir)):
+        if uc_id.startswith(PREFIX[kind]):
+            return kind, _get(kind, uc_id, folder)
+    raise UseCaseError(f"'{uc_id}': ids start with 'det_' (detection rule) or 'hunt_' (analytics query)")
+
+
 def _merge_params(uc, overrides):
+    """File defaults + the caller's values. An input left empty ("") in the file must be given:
+    a pivot run with no value would return nothing, and that looks like "no activity"."""
     params = dict(uc.get("params", {}))
     unknown = set(overrides or {}) - params.keys()
     if unknown:
         raise UseCaseError(f"{uc['id']}: unknown parameter(s) {sorted(unknown)}; allowed {sorted(params)}")
     params.update(overrides or {})
+    empty = sorted(k for k, v in params.items() if v == "")
+    if empty:
+        raise UseCaseError(f"{uc['id']}: give a value for {empty} (empty in the file = required)")
     return params
 
 
+# ------------------------------------------------------------------ what exists, and what it is
 def catalog(spark, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
     """One table of every use case: what exists, its status, and the inputs it takes."""
     rows = []
@@ -95,6 +166,34 @@ def catalog(spark, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
                          ", ".join(uc.get("attack", [])), json.dumps(uc.get("params", {})), uc["version"]))
     return spark.createDataFrame(rows, "kind STRING, id STRING, title STRING, status STRING, severity STRING, "
                                        "attack STRING, params STRING, version INT")
+
+
+def _block(heading, value):
+    if isinstance(value, str):
+        return [heading, textwrap.fill(" ".join(value.split()), 100, initial_indent="  ", subsequent_indent="  ")]
+    return [heading] + [textwrap.fill(" ".join(v.split()), 100, initial_indent="  - ", subsequent_indent="    ")
+                        for v in value]
+
+
+def describe(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
+    """A use case's documentation as text (for a rule: its ADS write-up). Use print(describe(id))."""
+    kind, uc = _find(uc_id, detections_dir, hunts_dir)
+    inputs = ", ".join(f"{k} = {v!r}" + (" (required)" if v == "" else "")
+                       for k, v in uc.get("params", {}).items()) or "none"
+    lines = [f"{uc['id']} (version {uc['version']}): {uc['title']}"]
+    if kind == "detection":
+        lines += [f"Status: {uc['status']} | Severity: {uc['severity']} | ATT&CK: {', '.join(uc['attack'])}",
+                  f"Inputs: {inputs} | Alerts expected on the sample: {uc['expected_on_sample']}"]
+        for k in ADS_FIELDS:
+            lines += _block(k.replace("_", " ").capitalize(), uc["ads"][k])
+    else:
+        lines += [f"Inputs: {inputs}"] + _block("Description", uc["description"])
+    return "\n".join(lines)
+
+
+def get_sql(uc_id, detections_dir=DETECTIONS_DIR, hunts_dir=HUNTS_DIR):
+    """The SQL stored in a use-case file."""
+    return _find(uc_id, detections_dir, hunts_dir)[1]["query"]["sql"].strip()
 
 
 # ------------------------------------------------------------------ shared building blocks
@@ -124,43 +223,84 @@ def register_building_blocks(spark, silver, lookups_dir=LOOKUPS_DIR):
         FROM sysmon_silver WHERE event_code = 3 AND initiated = true""")
 
 
-# ------------------------------------------------------------------ detections
-def run_detection(spark, uc, params=None):
-    df = spark.sql(uc["query"]["sql"], args=_merge_params(uc, params))
-    if df.columns != ALERT_COLUMNS:
-        raise UseCaseError(f"{uc['id']}: returns {df.columns}, must return {ALERT_COLUMNS}")
-    return df.select(F.lit(uc["id"]).alias("rule_id"), F.lit(uc["version"]).alias("rule_version"),
-                     F.lit(uc["title"]).alias("title"), F.lit(uc["severity"]).alias("severity"),
-                     F.array(*[F.lit(a) for a in uc["attack"]]).alias("attack"),
-                     F.lit(uc["status"]).alias("status"), *ALERT_COLUMNS)
+# ------------------------------------------------------------------ detection rules
+def _run_rule(spark, rule, params=None):
+    """Run one rule: rule info + the core alert columns + the rule's own extra columns.
+    Returns (dataframe, names of the extra columns)."""
+    df = spark.sql(rule["query"]["sql"], args=_merge_params(rule, params))
+    missing = [c for c in ALERT_COLUMNS if c not in df.columns]
+    if missing:
+        raise UseCaseError(f"{rule['id']}: missing alert column(s) {missing}; every rule must return {ALERT_COLUMNS}")
+    extras = [c for c in df.columns if c not in ALERT_COLUMNS]
+    clash = [c for c in extras if c in RULE_INFO + ["details"]]
+    if clash:
+        raise UseCaseError(f"{rule['id']}: column name(s) {clash} are reserved")
+    info = [F.lit(rule["id"]).alias("rule_id"), F.lit(rule["version"]).alias("rule_version"),
+            F.lit(rule["title"]).alias("title"), F.lit(rule["severity"]).alias("severity"),
+            F.array(*[F.lit(a) for a in rule["attack"]]).alias("attack"),
+            F.lit(rule["status"]).alias("status")]
+    return df.select(*info, *ALERT_COLUMNS, *extras), extras
 
 
-def run_detections(spark, folder=DETECTIONS_DIR, include_experimental=True, strict=False):
-    """Run every active detection. One broken rule does not stop the others (strict=False):
-    it is reported in `errors`. Tests use strict=True so a broken rule fails loudly."""
+def run_detection(spark, rule_id, params=None, folder=DETECTIONS_DIR):
+    """Run ONE rule by id, with all its columns. Runs whatever its status (you named it),
+    except 'deprecated'. params: change an input of the rule, e.g. {"window_seconds": 30}."""
+    rule = _get("detection", rule_id, folder)
+    if rule["status"] == "deprecated":
+        raise UseCaseError(f"{rule_id} is deprecated and cannot run")
+    return _run_rule(spark, rule, params)[0]
+
+
+def run_detections(spark, select=None, statuses=None, folder=DETECTIONS_DIR, strict=False):
+    """Run many rules and return ONE alert table: (alerts, errors).
+
+    Choose the rules in one of two ways (not both):
+      select=["det_...", ...]   exactly these rules; an experimental rule runs because you named it
+      statuses=(...)            every rule with one of these statuses; default ("production",)
+    A deprecated rule never runs.
+    Columns: rule info + the core alert columns + `details` (the rule's own extra columns as JSON
+    text, so rules with different extra columns still fit one table).
+    A rule that fails is listed in `errors` and the others still run (strict=True: stop instead)."""
+    if select is not None and statuses is not None:
+        raise UseCaseError("choose rules with select= or statuses=, not both")
+    rules = load_folder(folder, "detection")
+    if select is not None:
+        select = [select] if isinstance(select, str) else list(select)
+        by_id = {r["id"]: r for r in rules}
+        unknown = [s for s in select if s not in by_id]
+        if unknown:
+            raise UseCaseError(f"unknown rule id(s) {unknown}; have {sorted(by_id)}")
+        chosen = [by_id[s] for s in dict.fromkeys(select)]          # keep the order, drop repeats
+        deprecated = [r["id"] for r in chosen if r["status"] == "deprecated"]
+        if deprecated:
+            raise UseCaseError(f"deprecated rule(s) {deprecated} cannot run")
+    else:
+        statuses = set(DEFAULT_STATUSES if statuses is None else statuses)
+        runnable = STATUSES - {"deprecated"}
+        if not statuses or statuses - runnable:
+            raise UseCaseError(f"statuses must be some of {sorted(runnable)}, got {sorted(statuses)}")
+        chosen = [r for r in rules if r["status"] in statuses]
     alerts, errors = [], []
-    for uc in load_folder(folder, "detection"):
-        if uc["status"] == "deprecated" or (uc["status"] == "experimental" and not include_experimental):
-            continue
+    for rule in chosen:
         try:
-            alerts.append(run_detection(spark, uc))
+            df, extras = _run_rule(spark, rule)
+            details = F.to_json(F.struct(*extras)) if extras else F.lit(None).cast("string")
+            alerts.append(df.select(*RULE_INFO, *ALERT_COLUMNS, details.alias("details")))
         except Exception as e:          # noqa: BLE001  (report and continue)
             if strict:
                 raise
-            errors.append({"rule_id": uc["id"], "error": str(e).splitlines()[0][:300]})
+            first_line = (str(e).strip().splitlines() or [type(e).__name__])[0]
+            errors.append({"rule_id": rule["id"], "error": first_line[:300]})
     if not alerts:
         return None, errors
     return reduce(lambda a, b: a.unionByName(b), alerts), errors
 
 
-# ------------------------------------------------------------------ hunts
+# ------------------------------------------------------------------ analytics (hunts)
 def run_hunt(spark, hunt_id, params=None, folder=HUNTS_DIR, save_dir=None):
-    """Run one hunt. Params go to Spark as real parameters (never pasted into the SQL text).
+    """Run one analytics query. Inputs go to Spark as real parameters (never pasted into the SQL text).
     save_dir: also store the result (Parquet) + what produced it (meta.json), to reuse later."""
-    by_id = {uc["id"]: uc for uc in load_folder(folder, "hunt")}
-    if hunt_id not in by_id:
-        raise UseCaseError(f"no hunt '{hunt_id}'; have {sorted(by_id)}")
-    uc = by_id[hunt_id]
+    uc = _get("hunt", hunt_id, folder)
     args = _merge_params(uc, params)
     df = spark.sql(uc["query"]["sql"], args=args)
     if save_dir:

@@ -1,19 +1,36 @@
 id = "det_002_run_key_write"
 title = "Autostart (Run / RunOnce) registry value set"
-version = 1
-status = "production"
+version = 2
+status = "experimental"          # not tuned: on the sample it fires only on normal installers
 severity = "low"
 attack = ["T1547.001"]
-description = "A program set a registry value that starts a program at every logon (persistence)."
-false_positives = ["installers and updaters (OneDrive, Teams) register themselves"]
 expected_on_sample = 2
+
+[ads]
+goal = "Find a program that sets a registry value that starts a program at every logon (persistence)."
+strategy = "Registry value set (Event 13) under a Run or RunOnce key (lookups/run_keys.txt). Add who and what from the process start (Event 1). evidence = key = value."
+technical_context = "Matches the key path with contains() on lower-case text, so HKLM, HKU and WOW6432Node paths all match. confirmed is empty: this rule has no proof step."
+blind_spots = [
+    "other autostart places: services, scheduled tasks, the Startup folder, Winlogon keys",
+    "a value set by a tool that writes the registry file directly, without the Windows API",
+]
+false_positives = [
+    "installers and updaters register themselves (here: the Teams installer by msiexec, OneDriveSetup)",
+]
+validation = "2 alerts on the sample, both normal software (Teams installer, OneDrive setup). Not tuned yet, so experimental."
+priority = "Low alone. Higher when the same process or host also has another alert."
+response = [
+    "check the program in the value: path, signer, hash",
+    "hunt_process_activity with the alert's computer + process_guid: what else did the writer do?",
+]
 
 [query]
 sql = '''
-SELECT r.event_time, r.computer, r.event_record_id, r.process_guid,
+SELECT r.event_time, r.computer,
        coalesce(p.user, r.user) AS user, r.image, p.command_line,
        concat(r.target_object, ' = ', coalesce(r.details, '')) AS evidence,
-       CAST(NULL AS BOOLEAN) AS confirmed
+       CAST(NULL AS BOOLEAN) AS confirmed,
+       r.process_guid, r.event_record_id
 FROM sysmon_silver r
 LEFT SEMI JOIN lkp_run_keys k ON contains(lower(r.target_object), k.value)
 LEFT JOIN proc_start p ON p.computer = r.computer AND p.process_guid = r.process_guid

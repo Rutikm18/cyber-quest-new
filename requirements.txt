@@ -1,3 +1,4 @@
 pyspark~=4.1
 pandas
 ipykernel
+tomli; python_version < "3.11"

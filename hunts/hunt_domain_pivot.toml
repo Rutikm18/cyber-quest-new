@@ -1,10 +1,13 @@
 id = "hunt_domain_pivot"
 title = "Everything the processes that looked up a domain did next"
-version = 1
-description = "Pivot from a domain to the processes that resolved it, then list their events in time order."
+version = 2
+description = """
+Start from a domain (e.g. an alert's evidence): which processes on which hosts looked it up, and
+their process starts, connections, file writes, registry writes and DNS lookups in time order.
+"""
 
 [params]
-domain = "www.mediafire.com"
+domain = ""                      # empty = required: take it from the alert
 
 [query]
 sql = '''

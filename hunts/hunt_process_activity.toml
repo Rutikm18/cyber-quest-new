@@ -1,0 +1,35 @@
+id = "hunt_process_activity"
+title = "Everything one process did, by event type (response pivot)"
+version = 1
+description = """
+Start from an alert: give its computer and process_guid. One row per event type the process made,
+plus one row that counts the programs it started (always shown, also when 0: "started no other
+program" is a finding too). files_created lists the file names of Event 11.
+"""
+
+[params]
+computer = ""                    # empty = required: take it from the alert
+process_guid = ""
+
+[query]
+sql = '''
+SELECT e.event_code,
+       CASE e.event_code WHEN 1  THEN 'process start'    WHEN 3  THEN 'network connection'
+                         WHEN 11 THEN 'file created'     WHEN 13 THEN 'registry value set'
+                         WHEN 22 THEN 'DNS query'        WHEN 23 THEN 'file deleted'
+                         ELSE 'other' END                          AS event_type,
+       COUNT(*)                                                    AS events,
+       MIN(e.event_time)                                           AS first_seen,
+       MAX(e.event_time)                                           AS last_seen,
+       COUNT(DISTINCT e.dest_ip)                                   AS distinct_dest_ips,
+       collect_set(CASE WHEN e.event_code = 11 THEN e.target_filename END) AS files_created
+FROM sysmon_silver e
+WHERE e.computer = :computer AND e.process_guid = :process_guid
+GROUP BY e.event_code
+UNION ALL
+SELECT CAST(NULL AS INT), 'child process started', COUNT(*), MIN(c.event_time), MAX(c.event_time),
+       CAST(NULL AS BIGINT), CAST(NULL AS ARRAY<STRING>)
+FROM sysmon_silver c                -- no GROUP BY: always one row, even when the count is 0
+WHERE c.event_code = 1 AND c.computer = :computer AND c.parent_process_guid = :process_guid
+ORDER BY event_code NULLS LAST
+'''

@@ -1,18 +1,25 @@
 id = "hunt_dns_by_process"
-title = "Which programs look up which domains (non-Microsoft first)"
-version = 1
-description = "Baseline view: what normal DNS looks like, and what stands out."
+title = "DNS baseline: which programs look up which domains"
+version = 2
+description = """
+Every DNS lookup (Event 22), grouped by host, program and domain. Use it BEFORE writing a DNS rule:
+what does normal look like, which lookups are not Microsoft, and how noisy would the rule be?
+is_microsoft = the domain IS on lookups/allowed_domains.txt or is a TRUE sub-domain of one.
+"""
 
 [query]
 sql = '''
 SELECT d.computer, d.image_name, d.query_name,
-       COUNT(DISTINCT d.event_record_id) AS lookups,
-       MAX(w.value) IS NULL               AS non_microsoft,
+       COUNT(DISTINCT d.event_record_id) AS lookups,     -- DISTINCT: the joins could repeat a row
+       MAX(o.value) IS NOT NULL           AS is_office_app,
+       MAX(m.value) IS NOT NULL           AS is_microsoft,
        MIN(d.event_time)                  AS first_seen
 FROM sysmon_silver d
-LEFT JOIN lkp_allowed_domains w
-       ON d.query_name_lc = w.value OR endswith(d.query_name_lc, concat('.', w.value))
+LEFT JOIN lkp_office_apps o
+       ON d.image_name = o.value
+LEFT JOIN lkp_allowed_domains m
+       ON d.query_name_lc = m.value OR endswith(d.query_name_lc, concat('.', m.value))
 WHERE d.event_code = 22
 GROUP BY d.computer, d.image_name, d.query_name
-ORDER BY non_microsoft DESC, lookups DESC
+ORDER BY is_microsoft, is_office_app DESC, d.computer, d.image_name, d.query_name
 '''

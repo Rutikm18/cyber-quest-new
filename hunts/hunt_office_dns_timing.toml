@@ -1,0 +1,24 @@
+id = "hunt_office_dns_timing"
+title = "How many seconds after an Office program started did it look each domain up"
+version = 1
+description = """
+Every DNS lookup (Event 22) by an Office program, with the seconds since that same process started
+(Event 1). A document that fetches something does it within seconds of opening; user actions and
+background updates come later. NULL seconds = the process start is not in the data.
+"""
+
+[query]
+sql = '''
+SELECT d.computer, d.process_guid, d.image_name, d.query_name,
+       p.proc_start_time,
+       d.event_time AS lookup_time,
+       CAST(round((unix_millis(d.event_time) - unix_millis(p.proc_start_time)) / 1000.0, 3) AS DOUBLE)
+                    AS seconds_after_open
+FROM sysmon_silver d
+LEFT JOIN proc_start p
+       ON p.computer = d.computer AND p.process_guid = d.process_guid
+WHERE d.event_code = 22
+  AND (d.image_name IN (SELECT value FROM lkp_office_apps)
+       OR p.original_file_name_lc IN (SELECT value FROM lkp_office_apps))
+ORDER BY d.computer, d.process_guid, seconds_after_open
+'''
