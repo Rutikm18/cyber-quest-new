@@ -1,5 +1,13 @@
 # Rearc Cybersecurity Detection Quest
 
+> **This submission:** Parts 1–3 are in [`template_notebook.ipynb`](template_notebook.ipynb); the design
+> process is written up in [`SOLUTION.md`](SOLUTION.md) (PEAK phases). Companion docs:
+> [`PART1_APPROACH.md`](PART1_APPROACH.md) (load / parse / validate) and
+> [`PRODUCTION_NOTES.md`](PRODUCTION_NOTES.md) (known limits and how I'd productionize).
+> Detections are in `detections/*.toml`, analytics in `hunts/*.toml`, shared logic in
+> `sysmon_pipeline.py` / `usecases.py` / `alerting.py`. Tests: `python -m unittest discover -s tests`
+> (run in CI). AI usage is documented in `SOLUTION.md`.
+
 ## Q. What is this quest?
 The cybersecurity quest is a fun way to assess your hands-on engineering skills. It is also a good representation of the type of work associated with this role.
 
@@ -103,4 +111,3 @@ You ***may*** use AI as a reference tool but there will be a strong expectation 
 - Running SQL Queries Programmatically: [See Getting Started Docs](https://spark.apache.org/docs/latest/sql-getting-started.html#running-sql-queries-programmatically)
 
 </details>
-# cyber-quest-new

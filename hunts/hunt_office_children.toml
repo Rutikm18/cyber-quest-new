@@ -1,0 +1,15 @@
+id = "hunt_office_children"
+title = "Programs started by an Office app"
+version = 1
+description = "Office starting other programs (macro -> cmd/powershell pattern)."
+
+[params]
+parent_pattern = "%winword.exe"
+
+[query]
+sql = '''
+SELECT event_time, computer, parent_image, image, command_line
+FROM sysmon_silver
+WHERE event_code = 1 AND lower(parent_image) LIKE :parent_pattern
+ORDER BY event_time
+'''

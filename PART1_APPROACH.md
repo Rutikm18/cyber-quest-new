@@ -116,10 +116,10 @@
 
 ## Task 1.7: Test it
 - **Goal:** make sure the parser keeps working when logs change.
-- **Approach:** 30 unit tests with small made-up log lines, plus real-file checks (row counts, the LSASS findings, distinct process IDs). I also broke the code on purpose in a copy to confirm the tests fail.
+- **Approach:** 22 unit tests for the parser (`tests/test_sysmon_pipeline.py`) with small made-up log lines, plus real-file checks (row counts, the LSASS findings, distinct process IDs). I also broke the code on purpose in a copy to confirm the tests fail.
 - **Found by testing:** a join crashed on duplicate column names; the "parse failed" flag missed bad JSON; Python displayed the wrong timezone.
 - When I added tiers A and B, the stricter validation flagged my own test data for missing the new fields, which shows the check works.
-- **Run:** `python -m unittest discover -s tests -v` gives `Ran 30 tests ... OK`.
+- **Run:** `python -m unittest discover -s tests -v` gives `Ran 84 tests ... OK` (the whole repo suite — Parts 1–3; 22 of them cover this parser).
 
 ---
 

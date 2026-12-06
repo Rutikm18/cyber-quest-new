@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import json
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -20,6 +21,9 @@ OK_ANSWER = {"query_status": "ok", "urlhaus_reference": "https://urlhaus.abuse.c
              "host": MEDIAFIRE, "firstseen": "2022-09-01 10:00:00 UTC", "url_count": "1",
              "blacklists": {"spamhaus_dbl": "not listed", "surbl": "listed"},
              "urls": [{"url_status": "offline", "threat": "malware_download", "tags": ["ArkeiStealer"]}]}
+# RDAP answers (events[].eventAction == "registration"): one old, one 16 days before CREATED
+REGISTERED_OLD = {"events": [{"eventAction": "registration", "eventDate": "2006-03-01T00:00:00Z"}]}
+REGISTERED_NEW = {"events": [{"eventAction": "registration", "eventDate": "2026-11-20T00:00:00Z"}]}
 
 
 class OcsfDnsActivityTests(SparkTestCase):
@@ -132,6 +136,24 @@ class AlertPackagingTests(SparkTestCase):
         self.assertEqual(flat.confidence_reasons[0], "30 base: the rule matched")
         self.assertTrue(flat.confidence_reasons[1].startswith("+25 proof:"))
 
+    def test_append_new_alerts_is_idempotent_and_continues_numbering(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "alert_store.parquet")
+            # first run: the 1 production alert is new -> ALERT-000001
+            f1, skipped1, new1 = al.append_new_alerts(self.spark, self.alerts, store, created_time=CREATED)
+            self.assertEqual((skipped1, new1), (0, 1))
+            self.assertEqual(f1.first().finding_info.uid, "ALERT-000001")
+            # second run: same input, nothing new, store unchanged
+            f2, skipped2, new2 = al.append_new_alerts(self.spark, self.alerts, store, created_time=CREATED)
+            self.assertEqual((f2, skipped2, new2), (None, 1, 0))
+            self.assertEqual(self.spark.read.parquet(store).count(), 1)
+            # a genuinely new set of alerts continues numbering from the store's max
+            other = uc.run_detections(self.spark, select=["det_002_run_key_write"])[0]
+            f3, skipped3, new3 = al.append_new_alerts(self.spark, other, store, created_time=CREATED)
+            self.assertEqual((skipped3, new3), (0, 2))           # det_002 has 2 alerts on the sample
+            self.assertEqual(sorted(r.finding_info.uid for r in f3.collect()), ["ALERT-000002", "ALERT-000003"])
+            self.assertEqual(self.spark.read.parquet(store).count(), 3)
+
     def test_threat_intel_lands_on_the_matching_alert_only(self):
         ti = al.lookup_domains([MEDIAFIRE, "other.example"], auth_key="k", lookup=lambda d, k: OK_ANSWER, now=CREATED)
         enriched = al.add_threat_intel(self.spark, self.findings, ti)
@@ -142,6 +164,18 @@ class AlertPackagingTests(SparkTestCase):
         untouched = al.add_threat_intel(self.spark, self.findings, {"other.example": ti["other.example"]})
         self.assertEqual(untouched.first().enrichments, [])
         self.assertEqual(untouched.first().confidence_score, 75)       # no answer for this alert: score unchanged
+
+    def test_domain_age_enriches_and_scores_and_stacks_with_threat_intel(self):
+        ages_new = al.lookup_domain_ages([MEDIAFIRE], lookup=lambda d: REGISTERED_NEW, now=CREATED)
+        # age alone: 75 + 20 (new domain, RDAP = A, x1.0) = 95, with a domain_age enrichment
+        aged = al.add_domain_age(self.spark, self.findings, ages_new).first()
+        self.assertEqual(aged.confidence_score, 95)
+        self.assertEqual([e.type for e in aged.enrichments], ["domain_age"])
+        # stack on top of URLhaus: 75 + 10 + 4 (shared) + 20 = 109 -> capped 100; both enrichments kept
+        ti = al.lookup_domains([MEDIAFIRE], auth_key="k", lookup=lambda d, k: OK_ANSWER, now=CREATED)
+        stacked = al.add_domain_age(self.spark, al.add_threat_intel(self.spark, self.findings, ti), ages_new).first()
+        self.assertEqual(stacked.confidence_score, 100)
+        self.assertEqual(sorted(e.type for e in stacked.enrichments), ["domain_age", "threat_intel"])
 
     def test_threat_intel_points_join_the_score_once(self):
         listed = al.lookup_domains([MEDIAFIRE], auth_key="k", lookup=lambda d, k: OK_ANSWER, now=CREATED)
@@ -250,6 +284,33 @@ class ThreatIntelTests(unittest.TestCase):
         self.assertEqual(answer, {"query_status": "no_results"})
         self.assertEqual(sent, {"url": "https://urlhaus-api.abuse.ch/v1/host/", "method": "POST", "key": "k123",
                                 "body": b"host=www.mediafire.com", "timeout": 10})
+
+
+class DomainAgeTests(unittest.TestCase):
+    """RDAP domain-age source (no network: RDAP answers are faked)."""
+
+    def test_rdap_age_verdict_and_summary(self):
+        new = al.lookup_domain_ages(["evil.example"], lookup=lambda d: REGISTERED_NEW, now=CREATED)["evil.example"]
+        self.assertEqual((new["verdict"], new["age_days"]), ("new", 16))
+        self.assertIn("registered 2026-11-20", new["summary"])
+        old = al.lookup_domain_ages([MEDIAFIRE], lookup=lambda d: REGISTERED_OLD, now=CREATED)[MEDIAFIRE]
+        self.assertEqual(old["verdict"], "established")
+
+    def test_age_points_only_for_new_domains(self):
+        new = al.lookup_domain_ages(["evil.example"], lookup=lambda d: REGISTERED_NEW, now=CREATED)["evil.example"]
+        self.assertEqual([p for p, _ in al.age_points(new)], [20])          # 20 x 1.0 (RDAP = A)
+        self.assertIn("source reliability A", al.age_points(new)[0][1])
+        old = al.lookup_domain_ages([MEDIAFIRE], lookup=lambda d: REGISTERED_OLD, now=CREATED)[MEDIAFIRE]
+        self.assertEqual([p for p, _ in al.age_points(old)], [0])
+
+    def test_missing_date_and_errors_are_handled(self):
+        unknown = al.lookup_domain_ages(["x.example"], lookup=lambda d: {"events": []}, now=CREATED)["x.example"]
+        self.assertEqual(unknown["verdict"], "unknown")
+
+        def fails(d):
+            raise OSError("boom")
+        err = al.lookup_domain_ages(["x.example"], lookup=fails, now=CREATED)["x.example"]
+        self.assertEqual((err["verdict"], [p for p, _ in al.age_points(err)]), ("error", [0]))
 
 
 if __name__ == "__main__":

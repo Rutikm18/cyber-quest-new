@@ -55,6 +55,12 @@ EXPECTED_FIELDS = {
     18: ["pipe_name"],
     22: ["process_guid", "image", "query_name"],
 }
+# A DNS answer token is kept in query_ips only if it is a real IP. The earlier filter kept any
+# hex-and-dot string, so all-hex host names like 'ace.fed.cab' or 'dead.beef.cafe' leaked in as
+# fake IPs. IPv4 = four 0-255 octets; IPv6 = hex groups with at least one colon (so dotted names
+# are excluded, and a bare hex word like 'deadbeef' has no colon and is rejected).
+_IPV4_RE = r"^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$"
+_IPV6_RE = r"^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$"
 
 
 class DataQualityError(Exception):
@@ -139,12 +145,16 @@ def parse_sysmon(bronze, raw_map=RAW_FIELD_MAP, outer_map=OUTER_FIELD_MAP, dedup
         v = F.regexp_extract("hashes", rx, 1)
         df = df.withColumn(name, F.when(v == "", None).otherwise(v))
     # DNS answers '::ffff:1.2.3.4;::ffff:5.6.7.8;' -> ['1.2.3.4','5.6.7.8'].
-    # Keep only IP-looking tokens, so CNAME text like 'type:  5 a.b.com' is dropped.
+    # Keep only real IPs (IPv4 or IPv6), so CNAME text like 'type:  5 a.b.com' AND all-hex host
+    # names like 'ace.fed.cab' are dropped (see _IPV4_RE / _IPV6_RE).
     ips = F.transform(F.split("query_results", ";"), lambda x: F.regexp_replace(x, r"^::ffff:", ""))
-    df = df.withColumn("query_ips", F.filter(ips, lambda x: x.rlike(r"^[0-9a-fA-F:.]+$")))
+    df = df.withColumn("query_ips", F.filter(ips, lambda x: x.rlike(_IPV4_RE) | x.rlike(_IPV6_RE)))
     # lower-case helpers: Windows names are not case-consistent
     df = (df.withColumn("image_lc", F.lower("image"))
             .withColumn("image_name", F.element_at(F.split(F.lower("image"), r"\\"), -1))
+            # parent file name, same rule as image_name: lets a rule match the parent precisely
+            # (parent_image_name IN lkp_office_apps) without a backslash literal in SQL
+            .withColumn("parent_image_name", F.element_at(F.split(F.lower("parent_image"), r"\\"), -1))
             .withColumn("query_name_lc", F.lower("query_name")))
     df = df.drop("hashes")
     if dedupe:  # rows with no record id (corrupt lines) are kept, never merged

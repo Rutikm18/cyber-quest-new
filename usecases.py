@@ -325,7 +325,9 @@ def _run_rule(spark, rule, params=None):
     if missing:
         raise UseCaseError(f"{rule['id']}: missing alert column(s) {missing}; every rule must return {ALERT_COLUMNS}")
     extras = [c for c in df.columns if c not in ALERT_COLUMNS]
-    clash = [c for c in extras if c in RULE_INFO + ["details"]]
+    # 'details' and 'confidence_points' are added by run_detections() after the rule runs; a rule
+    # must not emit either as an extra column, or it would collide in the one alert table.
+    clash = [c for c in extras if c in RULE_INFO + ["details", "confidence_points"]]
     if clash:
         raise UseCaseError(f"{rule['id']}: column name(s) {clash} are reserved")
     severity = F.lit(rule["severity"])

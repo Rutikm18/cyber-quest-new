@@ -1,5 +1,10 @@
 # Allowed Microsoft domain suffixes. A domain is allowed if it IS one of these or is a TRUE sub-domain.
 # User-content services (sharepoint, onedrive, blob storage) are NOT here on purpose: attackers host files there.
+#
+# STARTER LIST - not production-tuned. Real Office endpoints also resolve many more Microsoft-owned domains
+# (azureedge.net, msftauth.net, msauth.net, *.windows.net, office365.com, live.com, aria.microsoft.com, ...).
+# Until this is built from a baseline (hunt_dns_by_process over weeks, confirmed against Microsoft's
+# published URL lists), det_001 is Hunting-tier on real data. See PRODUCTION_NOTES.md #4.
 office.com
 office.net
 microsoft.com

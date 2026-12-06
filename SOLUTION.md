@@ -18,7 +18,7 @@ pip install -r requirements.txt            # Java 17+ also needed
 cp .env.example .env                        # optional: URLhaus key (git ignores .env)
 set -a; source .env; set +a                 # without a key, threat intel shows not_checked
 jupyter notebook template_notebook.ipynb    # Kernel -> Restart & Run All
-python -m unittest discover -s tests        # 84 tests
+python -m unittest discover -s tests        # 96 tests
 ```
 
 | Path | Contents |
@@ -27,7 +27,7 @@ python -m unittest discover -s tests        # 84 tests
 | `detections/`, `hunts/`, `lookups/` | Part 2: rules, analytics queries and lists, as files |
 | `usecases.py` | Part 2: loads, checks and runs those files |
 | `alerting.py` | Part 3: OCSF, alert table, threat intel, confidence score |
-| `tests/` | 84 unit tests (no network) |
+| `tests/` | 96 unit tests (no network) |
 
 ---
 
@@ -74,7 +74,7 @@ Throughout: look at the data before deciding, check claims against primary sourc
 | Behaviour, not domain | alert when an Office app resolves a domain **not on the Microsoft allowlist**; MediaFire is never named | domains are cheap to change (Pyramid of Pain); this catches new ones | 1 match |
 | Add context | join the process start on `computer + process_guid` | analyst needs user, document, parent, hash | user, document, parent and hash on the alert |
 | Proof step | same process → outbound connection to an IP **this** lookup returned, within 60 s → `confirmed`, severity Medium → High | a lookup alone is noisy (Splunk ships the basic rule as Hunting) | confirmed, 5 ms later |
-| Rules as files | each rule is one TOML file: SQL, status, severity, ATT&CK, ADS, `expected_on_sample`; shared logic written once as views | reviewed in git like code; the same file runs in the notebook, the tests and a job | 2 extra rules kept `experimental`: on the sample they fire only on installers |
+| Rules as files | each rule is one TOML file: SQL, status, severity, ATT&CK, ADS, `expected_on_sample`; shared logic written once as views | reviewed in git like code; the same file runs in the notebook, the tests and a job | `det_004` (Office → a script interpreter / LOLBin) added as a 2nd production rule for the main maldoc TTP (0 on this clean sample); 2 more kept `experimental` (fire only on installers here) |
 | Validate | the real sample must give exactly 1 alert; small example logs that must and must not alert | the sample has one attack; edge cases need their own logs | tests + notebook assertion |
 
 **Rule details that prevent silent misses or false matches:**
@@ -96,8 +96,8 @@ Throughout: look at the data before deciding, check claims against primary sourc
 |---|---|---|---|
 | Normalize | every DNS lookup as an **OCSF 1.10.0 DNS Activity** event (class 4003) | vendor-neutral (AWS Security Lake, Splunk), with classes for events **and** alerts; ECS and CIM are tied to one vendor | 16 events; ids checked against the OCSF schema files |
 | Alert table | each alert as an **OCSF Detection Finding** (class 2004) in `alert`, plus a flat view `alert_flat` | OCSF to store and share; flat columns for the queue and dashboard | 1 row with who, what, when, why, threat intel, next steps |
-| Alert id | `ALERT-000001` for people; a same-event hash in `finding_info.uid_alt` | readable id; re-runs never raise the same alert twice | stable across runs |
-| Threat intel | **URLhaus** (abuse.ch) host lookup, only for domain evidence | answers "has this host served malware?"; free (VirusTotal's free tier is rate-limited) | `not_checked` without a key; the alert is always kept |
+| Alert id | `ALERT-000001` for people; a same-event hash in `finding_info.uid_alt` | readable id; re-runs never raise the same alert twice | stable across runs; `append_new_alerts` is the idempotent sink (skips seen `uid_alt`s, continues numbering) |
+| Threat intel | **URLhaus** (abuse.ch) host lookup **+ RDAP** domain age, only for domain evidence | "has this host served malware?" and "is the domain newly registered?"; two independent sources, both free | `not_checked` without a key; the alert is always kept |
 | Confidence | score 0–100 = base + points, each with a reason | severity = how bad; confidence = how sure, and why | **75 (High)** |
 
 **Confidence score:**
@@ -109,6 +109,7 @@ Throughout: look at the data before deciding, check claims against primary sourc
 | lookup within 10 s of the Office app starting | +10 |
 | file-sharing domain (`lookups/file_sharing_domains.txt`) | +10 |
 | URLhaus lists the host / host on a blocklist | +25 / +10, × source reliability (Admiralty **B** = 0.8) × 0.5 on shared services |
+| newly-registered domain (**RDAP**, < 30 days) | +20 × source reliability (Admiralty **A** = 1.0) |
 | not listed, no key, error | 0, never negative: a clean answer is not proof of safety |
 
 Bands: under 40 Low, 40–69 Medium, 70+ High.
@@ -193,7 +194,7 @@ The hypothesis is **supported**. An Office document opened by the user made Word
 
 | Check | Covers | Result |
 |---|---|---|
-| Unit tests (Python 3.10 and 3.13) | parser, quality gate, every rule on the sample and on edge-case logs, OCSF fields, ids, score bands and cap, threat intel with faked answers | 84 pass |
+| Unit tests (Python 3.10 and 3.13) | parser, quality gate, every rule on the sample and on edge-case logs (incl. `det_004` TP/TN), OCSF fields, ids, score bands and cap, idempotent sink, threat intel and domain age with faked answers | 96 pass |
 | Planted bugs | broke the code one place at a time, after a clean baseline run | every planted bug that applied was caught, after adding the one missing test the first run revealed |
 | Notebook assertions | detection result, data quality | stop the run on any change |
 
@@ -203,7 +204,7 @@ The hypothesis is **supported**. An Office document opened by the user made Word
 |---|---|
 | 15 minutes, 2 hosts: no false-positive rate | run over weeks of real telemetry; tune the allowlist and score weights |
 | one recorded attack | replay variants in a lab (Atomic Red Team T1566.001, T1204.002) |
-| blind spots: child process makes the call, direct-IP connection, DNS-over-HTTPS or proxy, payload on an allowlisted Microsoft service | separate rules; proxy logs |
+| blind spots: child process makes the call (now covered by `det_004`), direct-IP connection, DNS-over-HTTPS or proxy, payload on an allowlisted Microsoft service | separate rules; proxy logs |
 | no email or proxy logs | delivery is inferred; the full URL is unknown |
 | live URLhaus lookup not run in my build environment | tested with faked answers; verify with a real key |
 

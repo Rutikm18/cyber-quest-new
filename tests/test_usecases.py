@@ -23,6 +23,7 @@ LKP_DIR = os.path.join(ROOT, "lookups")
 DET_001 = "det_001_office_dns_non_ms"
 DET_002 = "det_002_run_key_write"
 DET_003 = "det_003_network_from_user_writable_dir"
+DET_004 = "det_004_office_spawns_child"
 
 GOOD_HUNT = """id = "{id}"
 title = "t"
@@ -195,6 +196,17 @@ class UseCaseRunTests(SparkTestCase):
         rule = {"id": "det_x", "version": 1, "title": "t", "severity": "low", "attack": ["T1000"],
                 "status": "experimental", "query": {"sql": "SELECT event_time FROM sysmon_silver"}}
         with self.assertRaisesRegex(uc.UseCaseError, "missing alert column"):
+            uc._run_rule(self.spark, rule)
+
+    def test_reserved_extra_column_name_is_refused(self):
+        # a rule must not emit 'confidence_points' (or 'details'): run_detections() adds them, so a
+        # rule column of the same name would collide in the one alert table
+        sql = ("SELECT event_time, computer, user, image, command_line, query_name AS evidence, "
+               "true AS confirmed, process_guid, event_record_id, 1 AS confidence_points "
+               "FROM sysmon_silver LIMIT 1")
+        rule = {"id": "det_x", "version": 1, "title": "t", "severity": "low", "attack": ["T1000"],
+                "status": "experimental", "query": {"sql": sql}}
+        with self.assertRaisesRegex(uc.UseCaseError, "reserved"):
             uc._run_rule(self.spark, rule)
 
     # ---- choosing rules: by id + status
@@ -430,6 +442,58 @@ class RuleEdgeCaseTests(SparkTestCase):
     def test_cname_only_answer_has_no_ip_to_prove_a_connection(self):
         r = self.alerts([ev1(1), ev22(2, "evil.example", "type:  5 cdn.example.net;"), ev3(3, "1.2.3.4")])[0]
         self.assertEqual((r.query_ips, r.confirmed), ([], False))
+
+
+POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+CMD = "C:\\Windows\\System32\\cmd.exe"
+
+
+def child(rec, image, parent_image=WORD, parent_guid=GUID, cmdline="x",
+          guid="{CHILD}", t="2023-01-27 11:30:20.000"):
+    """An Event 1 for a process started by `parent_image` (default: Word)."""
+    return line(1, {"EventRecordID": str(rec), "UtcTime": t, "ProcessGuid": guid, "Image": image,
+                    "CommandLine": cmdline, "ParentImage": parent_image, "ParentProcessGuid": parent_guid,
+                    "ProcessId": "5000", "ParentProcessId": "4200"}, user="LAB\\Administrator")
+
+
+class Det004Tests(SparkTestCase):
+    """det_004 (an Office app spawns a script interpreter / LOLBin) on small fake logs.
+    The sample has no such event (expected_on_sample = 0), so the rule is validated here."""
+
+    def alerts(self, lines):
+        uc.register_building_blocks(self.spark, self.silver(lines), LKP_DIR)
+        return uc.run_detection(self.spark, DET_004).orderBy("event_record_id").collect()
+
+    def points(self, lines):
+        uc.register_building_blocks(self.spark, self.silver(lines), LKP_DIR)
+        return [p.points for p in uc.run_detections(self.spark, select=[DET_004])[0].first().confidence_points]
+
+    def test_office_spawning_a_lolbin_alerts(self):
+        rows = self.alerts([child(2, POWERSHELL)])
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r.evidence, r.severity), ("winword.exe -> powershell.exe", "high"))
+        self.assertTrue(r.image.lower().endswith("powershell.exe"))
+        self.assertEqual(r.parent_image, WORD)
+
+    def test_non_office_parent_does_not_alert(self):
+        self.assertEqual(self.alerts([child(2, POWERSHELL, parent_image="C:\\Windows\\explorer.exe")]), [])
+
+    def test_office_spawning_a_normal_program_does_not_alert(self):
+        self.assertEqual(self.alerts([child(2, "C:\\Windows\\splwow64.exe")]), [])
+
+    def test_renamed_office_parent_is_caught_via_original_file_name(self):
+        # parent is a renamed WINWORD.EXE on disk ('notes.exe'); only its ORIGINAL name identifies it
+        parent = line(1, {"EventRecordID": "1", "UtcTime": "2023-01-27 11:30:11.000", "ProcessGuid": "{PARENT}",
+                          "Image": "C:\\Temp\\notes.exe", "OriginalFileName": "WINWORD.EXE",
+                          "ParentImage": "C:\\Windows\\explorer.exe", "ProcessId": "4200"})
+        kid = child(2, CMD, parent_image="C:\\Temp\\notes.exe", parent_guid="{PARENT}")
+        self.assertEqual([r.evidence for r in self.alerts([parent, kid])], ["notes.exe -> cmd.exe"])
+
+    def test_obfuscated_child_command_line_raises_confidence(self):
+        self.assertEqual(self.points([child(2, POWERSHELL, cmdline="powershell -nop -w hidden -enc ZQBjAGgA")]), [20])
+        self.assertEqual(self.points([child(3, POWERSHELL, cmdline="powershell Get-Date")]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

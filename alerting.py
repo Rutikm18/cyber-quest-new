@@ -44,13 +44,16 @@ ANALYTIC_STATE = {"production": (1, "Active"), "experimental": (3, "Experimental
 ALERT_ID_FORMAT = "ALERT-%06d"                               # ALERT-000001: short, for analysts and tickets
 URLHAUS_HOST_API = "https://urlhaus-api.abuse.ch/v1/host/"
 URLHAUS_KEY_ENV = "URLHAUS_AUTH_KEY"
+RDAP_API = "https://rdap.org/domain/"               # domain registration lookup; free, no key
+NEW_DOMAIN_DAYS = 30                                 # registered more recently than this = a phishing signal
 # Confidence score: bands (lowest score of each), and the threat-intel points.
 CONFIDENCE_BANDS = [(70, 3, "High"), (40, 2, "Medium"), (0, 1, "Low")]   # OCSF confidence_id 3/2/1
-TI_POINTS = {"listed": 25, "blocklisted": 10}       # before the two factors below
+TI_POINTS = {"listed": 25, "blocklisted": 10, "new_domain": 20}  # before the factors below
 # Admiralty code (NATO): source reliability A (completely reliable) ... F (cannot be judged).
 # URLhaus = B, usually reliable: entries are submitted by researchers and reviewed by abuse.ch.
+# RDAP = A: it is the authoritative registry's own record of when a domain was created.
 # The letter is the standard; the number for it is our own choice (the code has no numbers).
-TI_SOURCE_RELIABILITY = {"URLhaus": ("B", 0.8)}
+TI_SOURCE_RELIABILITY = {"URLhaus": ("B", 0.8), "RDAP": ("A", 1.0)}
 SHARED_SERVICE_FACTOR = 0.5                         # TI hit on a file-sharing service counts half
 ENRICHMENTS = ("array<struct<name:string, value:string, provider:string, type:string, "
                "short_desc:string, src_url:string, created_time:bigint, data:string>>")
@@ -97,6 +100,12 @@ def _observables(*items):
     return F.filter(F.array(*[F.struct(F.lit(n).alias("name"), F.lit(t).alias("type_id"),
                                        v.cast("string").alias("value")) for n, t, v in items]),
                     lambda o: o["value"].isNotNull())
+
+
+def _same_event_key():
+    """OCSF finding_info.uid_alt: SHA-256 of rule + host + event record id. The same on every run for
+    the same event, so a scheduled job can skip an alert it already raised (see append_new_alerts)."""
+    return F.sha2(F.concat_ws("|", "rule_id", "computer", F.col("event_record_id").cast("string")), 256)
 
 
 # ------------------------------------------------------------------ 3.1 normalized events
@@ -158,7 +167,7 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR, firs
         raise ValueError(f"first_number must be a whole number from 1, got {first_number!r}")
     created = created_time or datetime.datetime.now(datetime.timezone.utc)
     created_ms = int(created.timestamp() * 1000)
-    same_event_key = F.sha2(F.concat_ws("|", "rule_id", "computer", F.col("event_record_id").cast("string")), 256)
+    same_event_key = _same_event_key()
     a = (alerts.withColumn("_key", same_event_key)
                .join(F.broadcast(rule_table(spark, folder)), "rule_id", "left"))
     a = a.join(F.broadcast(_alert_numbers(spark, a, first_number)), "_key", "left")
@@ -272,6 +281,30 @@ def register_alert_table(spark, findings):
     return spark.table("alert_flat")
 
 
+def append_new_alerts(spark, alerts, store_dir, created_time=None, folder=DETECTIONS_DIR):
+    """Idempotent alert sink: what a scheduled job uses instead of calling package_alerts directly.
+    Package and append to the parquet store at `store_dir` ONLY the alerts whose same-event key
+    (uid_alt) is not already stored, numbering the new ones after the store's current highest ALERT id.
+    Re-running with the same input appends nothing (see PRODUCTION_NOTES.md #3).
+    Returns (appended_findings | None, n_skipped, n_new). `alerts` is the raw run_detections() output
+    (what package_alerts takes), or None."""
+    if alerts is None:
+        return None, 0, 0
+    existing_keys, next_num = set(), 1
+    if os.path.isdir(store_dir) and any(f.endswith(".parquet") for f in os.listdir(store_dir)):
+        stored = spark.read.parquet(store_dir)
+        existing_keys = {r[0] for r in stored.select("finding_info.uid_alt").distinct().collect()}
+        nums = [int(r[0].rsplit("-", 1)[1]) for r in stored.select("finding_info.uid").collect() if r[0]]
+        next_num = max(nums) + 1 if nums else 1
+    fresh = alerts.where(~_same_event_key().isin(*existing_keys)) if existing_keys else alerts
+    n_total, n_new = alerts.count(), fresh.count()
+    if n_new == 0:
+        return None, n_total, 0
+    findings = package_alerts(spark, fresh, created_time=created_time, folder=folder, first_number=next_num)
+    findings.write.mode("append").parquet(store_dir)
+    return findings, n_total - n_new, n_new
+
+
 # ------------------------------------------------------------------ 3.3 threat intel
 def domains_to_check(findings):
     """The domains in the alerts: only evidence of type "domain" (never host names or user names)."""
@@ -289,9 +322,11 @@ def urlhaus_host(host, auth_key, timeout=10):
         return json.loads(response.read().decode("utf-8"))
 
 
-def _result(domain, verdict, summary, checked, src_url=None, answer=None, blocklists=()):
-    return {"domain": domain, "provider": "URLhaus", "verdict": verdict, "summary": summary,
+def _result(domain, verdict, summary, checked, src_url=None, answer=None, blocklists=(),
+            provider="URLhaus", age_days=None):
+    return {"domain": domain, "provider": provider, "verdict": verdict, "summary": summary,
             "src_url": src_url, "checked_ms": int(checked.timestamp() * 1000), "blocklists": list(blocklists),
+            "age_days": age_days,
             "data": json.dumps({"verdict": verdict, "answer": answer})}
 
 
@@ -393,3 +428,90 @@ def add_threat_intel(spark, findings, ti, shared_services=None):
     return (scored.withColumns(_confidence_columns(F.col("unmapped.confidence.base"),
                                                    F.col("unmapped.confidence.points")))
                   .drop("ti_domain", "ti", "ti_points"))
+
+
+# ------------------------------------------------------------------ 3.3b domain age (a second source)
+# Threat intel should not be a single source. RDAP gives the domain's registration date: a newly
+# registered domain is a strong phishing signal, independent of whether anyone has reported malware on
+# it yet. Additive to URLhaus, same confidence machinery, never changes severity (see PRODUCTION_NOTES #5).
+def rdap_domain(host, timeout=10):
+    """Ask RDAP (rdap.org routes to the authoritative registry) about one domain. Returns its JSON
+    answer as a dict. Plain GET, no key."""
+    request = urllib.request.Request(RDAP_API + urllib.parse.quote(host), method="GET")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _from_rdap(domain, answer, checked):
+    """Turn an RDAP answer into an age verdict ('new' / 'established' / 'unknown') and a one-line
+    summary. 'new' = registered more recently than NEW_DOMAIN_DAYS."""
+    link = RDAP_API + domain
+    reg = next((e.get("eventDate") for e in (answer.get("events") or [])
+                if e.get("eventAction") == "registration"), None)
+    if not reg:
+        return _result(domain, "unknown", "RDAP: no registration date in the record",
+                       checked, link, answer, provider="RDAP")
+    try:
+        reg_dt = datetime.datetime.fromisoformat(reg.replace("Z", "+00:00"))
+        if reg_dt.tzinfo is None:
+            reg_dt = reg_dt.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return _result(domain, "unknown", f"RDAP: unparseable registration date {reg!r}",
+                       checked, link, answer, provider="RDAP")
+    age_days = (checked - reg_dt).days
+    verdict = "new" if age_days < NEW_DOMAIN_DAYS else "established"
+    return _result(domain, verdict, f"RDAP: registered {reg_dt.date()} ({age_days} days ago)",
+                   checked, link, answer, provider="RDAP", age_days=age_days)
+
+
+def lookup_domain_ages(domains, lookup=rdap_domain, now=None):
+    """Ask RDAP for each domain's registration date, once. Returns {domain: result}. No key needed.
+    RDAP down / unparseable: the result says so ('error' / 'unknown') and the alert is kept."""
+    results = {}
+    for domain in sorted({d.strip().lower().rstrip(".") for d in domains if d and d.strip()}):
+        checked = now or datetime.datetime.now(datetime.timezone.utc)
+        try:
+            results[domain] = _from_rdap(domain, lookup(domain), checked)
+        except Exception as e:          # noqa: BLE001  network, HTTP or JSON error: report it, keep the alert
+            results[domain] = _result(domain, "error", f"RDAP lookup failed: {type(e).__name__}: {e}"[:300],
+                                      checked, provider="RDAP")
+    return results
+
+
+def age_points(result):
+    """Confidence points for a domain-age (RDAP) result: [(points, reason)]. Only a newly-registered
+    domain adds points (x the source's reliability). Any other verdict gives one 0-point line, so the
+    analyst sees that domain age was checked. Age alone is never proof."""
+    provider, verdict = result["provider"], result["verdict"]
+    if verdict != "new":
+        return [(0, f"domain age: {provider} {verdict}, 0 points (age alone is not proof)")]
+    grade, weight = TI_SOURCE_RELIABILITY[provider]
+    age = result.get("age_days")
+    return [(round(TI_POINTS["new_domain"] * weight),
+             f"domain age: {provider} says registered {age} days ago (< {NEW_DOMAIN_DAYS}); newly-registered "
+             f"domains are common in phishing ({TI_POINTS['new_domain']} x {weight} source reliability {grade})")]
+
+
+def add_domain_age(spark, findings, ages):
+    """Add each domain's RDAP age result to its alerts as a SECOND OCSF enrichment (alongside any
+    threat-intel enrichment) and add its points to the confidence score. Run after add_threat_intel."""
+    rows = [(d, r["provider"], r["summary"], r["src_url"], r["checked_ms"], r["data"],
+             [(p, reason, "domain_age") for p, reason in age_points(r)]) for d, r in ages.items()]
+    answers = (spark.createDataFrame(rows, "ti_domain string, provider string, short_desc string, "
+                                           f"src_url string, created_time bigint, data string, age_pts {CONFIDENCE_POINTS}")
+                    .select("ti_domain", "age_pts", F.array(F.struct(
+                        F.lit("query.hostname").alias("name"), F.col("ti_domain").alias("value"),
+                        "provider", F.lit("domain_age").alias("type"), "short_desc", "src_url",
+                        "created_time", "data")).cast(ENRICHMENTS).alias("age_enr")))
+    domain = F.lower(F.col("evidences")[0]["query"]["hostname"])
+    old = F.col("unmapped.confidence.points")
+    points = F.when(F.col("age_pts").isNull(), old).otherwise(       # no RDAP answer for this alert: keep its points
+        F.concat(F.filter(old, lambda p: p["source"] != "domain_age"), F.col("age_pts")))
+    enrichments = F.when(F.col("age_enr").isNull(), F.col("enrichments")).otherwise(   # append, don't overwrite
+        F.concat(F.col("enrichments"), F.col("age_enr")))
+    scored = (findings.join(F.broadcast(answers), domain == F.col("ti_domain"), "left")
+                      .withColumn("enrichments", enrichments)
+                      .withColumn("unmapped", F.col("unmapped").withField("confidence.points", points)))
+    return (scored.withColumns(_confidence_columns(F.col("unmapped.confidence.base"),
+                                                   F.col("unmapped.confidence.points")))
+                  .drop("ti_domain", "age_enr", "age_pts"))

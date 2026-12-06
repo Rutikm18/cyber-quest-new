@@ -1,0 +1,70 @@
+id = "det_004_office_spawns_child"
+title = "Office app started a script interpreter or LOLBin"
+version = 1
+status = "production"            # experimental | production | deprecated (only production runs by default)
+severity = "high"               # low | medium | high
+attack = ["T1566.001", "T1204.002", "T1059", "T1218"]
+evidence_type = "text"          # parent -> child; not a domain/ip/registry, so never sent to threat intel
+expected_on_sample = 0          # the sample contains no Office app that spawns a child (checked by the tests)
+
+# Confidence score (Part 3): how sure, 0-100 = base + points, max 100. Bands: <40 Low, 40-69 Medium, 70+ High.
+# An Office app spawning a script interpreter is high-fidelity on its own (base = Medium); an obfuscated
+# or download-style child command line pushes it to High.
+[confidence]
+base = 60
+
+[[confidence.points]]
+when = "command_line IS NOT NULL AND lower(command_line) rlike '(-enc |-encodedcommand|frombase64string|downloadstring|downloadfile|-nop |-noprofile|-w hidden|-windowstyle hidden|invoke-expression|certutil|bitsadmin)'"
+points = 20
+reason = "obfuscation/download markers in the child command line (encoded command, hidden window, Invoke-Expression/DownloadString, certutil/bitsadmin)"
+
+[ads]
+goal = "Find a Microsoft Office program that starts a script interpreter or LOLBin (PowerShell, cmd, mshta, wscript, cscript, rundll32, regsvr32, ...): the step where a macro or an exploit in an opened attachment runs its payload."
+strategy = "Process start (Event 1) whose child program (image) is on lookups/lolbins.txt and whose parent is an Office app - matched by the parent's file name, or by the original file name of a renamed Office binary. evidence = parent -> child. No proof step: an Office app spawning a script interpreter is itself the finding."
+technical_context = "Child = Event 1 from sysmon_silver. Parent matched on parent_image_name (precomputed in Part 1, same rule as image_name) against lkp_office_apps, with a LEFT JOIN to the proc_start building block on parent_process_guid to add the parent's original file name (for a renamed Office app), its command line (which document was open) and its hash. Join key is computer + process_guid (GUIDs are unique per host; PIDs are reused). Times use event_time."
+blind_spots = [
+    "the payload interpreter is not on lookups/lolbins.txt (an uncommon LOLBin, or renamed)",
+    "Office injects into an existing process instead of spawning a child (no Event 1)",
+    "a grandchild runs the payload (Office -> cmd -> powershell): this rule matches only a direct Office child; chain it with hunt_process_activity",
+    "the parent Office process start is missing AND the parent is renamed: no file name and no original name to match",
+]
+false_positives = [
+    "enterprise Office add-ins, templates or macro-based internal tools that legitimately shell out (rare; baseline, then allowlist the specific parent+child+command)",
+    "IT automation a user launches from inside Office",
+]
+validation = "0 alerts on the sample: no Office app starts a script interpreter here (PowerShell and rundll32 appear only under non-Office parents), so the rule is validated on small example logs in tests/test_usecases.py - Word -> PowerShell and a renamed-Office parent -> cmd must alert; a non-Office parent -> PowerShell and Office -> a normal program must not. Confidence rises when the child command line shows download/obfuscation markers."
+priority = "High. Unlike det_002/003 (which fire only on installers and stay experimental), an Office application spawning a script interpreter is a well-established high-fidelity signal - a default alert in most EDRs and Sigma rulesets - so it ships as production even though this 15-minute sample contains none. Confidence (how sure) is separate: base Medium, High when the child command line is obfuscated."
+response = [
+    "scope: user, computer, which document (parent_command_line), when (event_time)",
+    "read the child command line: decode any -enc / base64, note any download URL or dropped path",
+    "hunt_process_activity with the alert's computer + process_guid: what did the child do next (network, files, registry)?",
+    "collect the document from the parent's command line; pull proxy logs for any URL the child contacted",
+    "if the child connected out or wrote an executable, isolate the host",
+]
+
+# Literal string (three single quotes): backslashes are kept as typed. This SQL needs none - the parent
+# and child file names come from the precomputed parent_image_name / image_name columns and the lookup lists.
+[query]
+sql = '''
+SELECT c.event_time, c.computer,
+       coalesce(c.user, p.user)                          AS user,
+       c.image,                                           -- the child process (the LOLBin / interpreter)
+       c.command_line,                                    -- the child's command line: often the payload
+       concat(c.parent_image_name, ' -> ', c.image_name) AS evidence,   -- e.g. winword.exe -> powershell.exe
+       CAST(NULL AS BOOLEAN)                             AS confirmed,  -- no proof step: the spawn is the evidence
+       c.process_guid, c.event_record_id,
+       -- this rule's own triage columns
+       c.parent_image,
+       p.command_line                                    AS parent_command_line,  -- which document the Office app opened
+       c.integrity_level,
+       c.sha256                                          AS child_sha256,
+       c.parent_process_guid
+FROM sysmon_silver c
+LEFT JOIN proc_start p                                    -- the parent's own start: original name, cmdline, hash
+       ON p.computer = c.computer AND p.process_guid = c.parent_process_guid
+WHERE c.event_code = 1
+  AND c.image_name IN (SELECT value FROM lkp_lolbins)
+  AND (c.parent_image_name IN (SELECT value FROM lkp_office_apps)       -- Office parent by file name,
+       OR p.original_file_name_lc IN (SELECT value FROM lkp_office_apps))  -- or a renamed Office binary
+ORDER BY c.event_time
+'''

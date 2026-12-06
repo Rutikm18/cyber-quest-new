@@ -1,4 +1,4 @@
 pyspark~=4.1
-pandas
+pandas<3.0          # PySpark 4.x does not yet fully support pandas 3.x (.toPandas() may break)
 ipykernel
 tomli; python_version < "3.11"

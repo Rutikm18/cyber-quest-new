@@ -25,6 +25,12 @@ class PipelineTests(SparkTestCase):
         df = self.silver([ev22(1, "x.com", "type:  5 cdn.example.com;::ffff:9.9.9.9;")])
         self.assertEqual(df.first().query_ips, ["9.9.9.9"])
 
+    def test_all_hex_host_names_are_not_mistaken_for_ips(self):
+        # all-hex dotted names ('ace.fed.cab') and bare hex words ('deadbeef') must NOT be kept as
+        # IPs (regression for the old ^[0-9a-fA-F:.]+$ filter). Real IPv4/IPv6 still pass.
+        df = self.silver([ev22(1, "x.com", "ace.fed.cab;deadbeef;::ffff:9.9.9.9;2606:4700::1;")])
+        self.assertEqual(df.first().query_ips, ["9.9.9.9", "2606:4700::1"])
+
     def test_hash_blob_is_split_and_missing_hash_is_null(self):
         df = self.silver([ev1(1), ev22(2, "x.com")])
         r1 = df.filter("event_code = 1").first()

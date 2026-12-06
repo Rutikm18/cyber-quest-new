@@ -1,0 +1,31 @@
+# Script interpreters and living-off-the-land binaries (LOLBins) that an Office document should
+# almost never start directly. A maldoc macro / exploit spawns one of these to run its payload.
+# Lower-case file names, matched exactly against image_name. Sources: MITRE ATT&CK T1059
+# (Command and Scripting Interpreter), T1218 (System Binary Proxy Execution), and LOLBAS
+# (lolbas-project.github.io). Keep this to binaries that are high-signal AS A CHILD OF OFFICE;
+# review before production.
+# -- script interpreters (T1059) --
+powershell.exe
+powershell_ise.exe
+pwsh.exe
+cmd.exe
+wscript.exe
+cscript.exe
+# -- signed proxy execution / LOLBins (T1218) --
+mshta.exe
+rundll32.exe
+regsvr32.exe
+installutil.exe
+regasm.exe
+regsvcs.exe
+msbuild.exe
+cmstp.exe
+hh.exe
+# -- download / staging utilities (T1105) --
+certutil.exe
+bitsadmin.exe
+curl.exe
+# -- other execution helpers --
+wmic.exe
+schtasks.exe
+forfiles.exe
