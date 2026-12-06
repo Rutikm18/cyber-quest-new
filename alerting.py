@@ -285,7 +285,7 @@ def append_new_alerts(spark, alerts, store_dir, created_time=None, folder=DETECT
     """Idempotent alert sink: what a scheduled job uses instead of calling package_alerts directly.
     Package and append to the parquet store at `store_dir` ONLY the alerts whose same-event key
     (uid_alt) is not already stored, numbering the new ones after the store's current highest ALERT id.
-    Re-running with the same input appends nothing (see docs/PRODUCTION_NOTES.md #3).
+    Re-running with the same input appends nothing (see docs/production-notes.md #3).
     Returns (appended_findings | None, n_skipped, n_new). `alerts` is the raw run_detections() output
     (what package_alerts takes), or None."""
     if alerts is None:
@@ -433,7 +433,7 @@ def add_threat_intel(spark, findings, ti, shared_services=None):
 # ------------------------------------------------------------------ 3.3b domain age (a second source)
 # Threat intel should not be a single source. RDAP gives the domain's registration date: a newly
 # registered domain is a strong phishing signal, independent of whether anyone has reported malware on
-# it yet. Additive to URLhaus, same confidence machinery, never changes severity (see docs/PRODUCTION_NOTES.md #5).
+# it yet. Additive to URLhaus, same confidence machinery, never changes severity (see docs/production-notes.md #5).
 def rdap_domain(host, timeout=10):
     """Ask RDAP (rdap.org routes to the authoritative registry) about one domain. Returns its JSON
     answer as a dict. Plain GET, no key."""
