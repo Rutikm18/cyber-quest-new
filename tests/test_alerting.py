@@ -96,11 +96,16 @@ class AlertPackagingTests(SparkTestCase):
         self.assertEqual(json.loads(r.unmapped.rule_columns)["dest_port"], 443)
         self.assertEqual((r.unmapped.confidence.base, len(r.unmapped.confidence.points)), (30, 3))
 
-    def test_alert_id_is_the_same_on_every_run(self):
+    def test_alert_id_is_a_short_number_and_the_same_event_key_stays(self):
         later = al.package_alerts(self.spark, self.alerts, created_time=CREATED + datetime.timedelta(days=1)).first()
-        expected = hashlib.sha256(b"det_001_office_dns_non_ms|win-host-ctus-attack-range-212|342184").hexdigest()
-        self.assertEqual(self.findings.first().finding_info.uid, expected)
-        self.assertEqual(later.finding_info.uid, expected)          # same event -> same alert id: re-runs de-duplicate
+        key = hashlib.sha256(b"det_001_office_dns_non_ms|win-host-ctus-attack-range-212|342184").hexdigest()
+        for r in (self.findings.first(), later):                    # same input -> same numbers, same key
+            self.assertEqual((r.finding_info.uid, r.finding_info.uid_alt), ("ALERT-000001", key))
+        nxt = al.package_alerts(self.spark, self.alerts, first_number=42).first()
+        self.assertEqual(nxt.finding_info.uid, "ALERT-000042")       # a real table passes its last number + 1
+        for bad in (0, -1, "1", True):
+            with self.subTest(first_number=bad), self.assertRaises(ValueError):
+                al.package_alerts(self.spark, self.alerts, first_number=bad)
 
     def test_only_domain_evidence_is_sent_to_threat_intel(self):
         self.assertEqual(al.domains_to_check(self.findings), [MEDIAFIRE])
@@ -109,7 +114,11 @@ class AlertPackagingTests(SparkTestCase):
         self.assertEqual(al.domains_to_check(other), [])            # registry keys and ip:port are never sent
         self.assertEqual({(r.severity_id, r.confidence_id, r.confidence_score) for r in other.collect()},
                          {(2, 0, None)})                            # no [confidence] in the file: Unknown
-        self.assertEqual(other.select("finding_info.uid").distinct().count(), other.count())
+        rows = other.orderBy("finding_info.uid").collect()            # numbered 1..n in event order
+        self.assertEqual([r.finding_info.uid for r in rows], [f"ALERT-{n:06d}" for n in range(1, len(rows) + 1)])
+        times = [(r.finding_info.first_seen_time, r.finding_info.analytic.uid) for r in rows]
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(other.select("finding_info.uid_alt").distinct().count(), other.count())
 
     def test_flat_view_reads_the_same_rows(self):
         flat = al.register_alert_table(self.spark, self.findings).first()

@@ -35,12 +35,14 @@ import urllib.parse
 import urllib.request
 
 import pyspark.sql.functions as F
+from pyspark.sql import Window
 
 from usecases import CONFIDENCE_POINTS, DETECTIONS_DIR, rule_table
 
 OCSF_VERSION = "1.10.0"
 SEVERITY_ID = {"low": 2, "medium": 3, "high": 4}             # OCSF: 1 Informational ... 5 Critical
 ANALYTIC_STATE = {"production": (1, "Active"), "experimental": (3, "Experimental")}   # OCSF analytic.state_id
+ALERT_ID_FORMAT = "ALERT-%06d"                               # ALERT-000001: short, for analysts and tickets
 URLHAUS_HOST_API = "https://urlhaus-api.abuse.ch/v1/host/"
 URLHAUS_KEY_ENV = "URLHAUS_AUTH_KEY"
 # Confidence score: bands (lowest score of each), and the threat-intel points.
@@ -145,16 +147,24 @@ def register_ocsf_dns_activity(spark):
 
 
 # ------------------------------------------------------------------ 3.2 alerts
-def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR):
+def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR, first_number=1):
     """The rows of run_detections() as OCSF Detection Findings: one alert row per detection.
     created_time: when the alerts are made (default: now, UTC). enrichments start empty (add_threat_intel).
-    finding_info.uid (the alert id) is the same on every run for the same event, so a re-run can be
-    de-duplicated instead of alerting twice."""
+    Two ids:
+      finding_info.uid      the alert id an analyst uses: ALERT-000001, ALERT-000002, ... numbered in
+                            event order from first_number. A real alert table would pass its last number + 1.
+      finding_info.uid_alt  the same-event key: SHA-256 of rule + host + event record id. The same on every
+                            run for the same event, so a scheduled job can skip an alert it already raised."""
+    if not isinstance(first_number, int) or isinstance(first_number, bool) or first_number < 1:
+        raise ValueError(f"first_number must be a whole number from 1, got {first_number!r}")
     created = created_time or datetime.datetime.now(datetime.timezone.utc)
     created_ms = int(created.timestamp() * 1000)
     a = alerts.join(F.broadcast(rule_table(spark, folder)), "rule_id", "left")
     is_domain = F.col("evidence_type") == "domain"
-    alert_id = F.sha2(F.concat_ws("|", "rule_id", "computer", F.col("event_record_id").cast("string")), 256)
+    same_event_key = F.sha2(F.concat_ws("|", "rule_id", "computer", F.col("event_record_id").cast("string")), 256)
+    # event order, then rule + host + record id: the same input always gets the same numbers
+    order = Window.orderBy("event_time", "rule_id", "computer", "event_record_id")
+    alert_id = F.format_string(ALERT_ID_FORMAT, F.row_number().over(order) + (first_number - 1))
     return a.select(
         F.lit(2004).alias("class_uid"), F.lit("Detection Finding").alias("class_name"),
         F.lit(2).alias("category_uid"), F.lit("Findings").alias("category_name"),
@@ -169,7 +179,7 @@ def package_alerts(spark, alerts, created_time=None, folder=DETECTIONS_DIR):
         F.format_string("%s: %s on %s, user %s", "title", "evidence", "computer",
                         F.coalesce("user", F.lit("unknown"))).alias("message"),
         F.struct(
-            alert_id.alias("uid"), F.col("title").alias("title"), F.col("goal").alias("desc"),
+            alert_id.alias("uid"), same_event_key.alias("uid_alt"), F.col("title").alias("title"), F.col("goal").alias("desc"),
             F.struct(F.col("rule_id").alias("uid"), F.col("title").alias("name"),
                      F.lit(1).alias("type_id"), F.lit("Rule").alias("type"),
                      F.col("rule_version").cast("string").alias("version"),
